@@ -125,8 +125,10 @@ static void sb_hold(uint32_t *slot, uint32_t obj) {
 
 /* Move the selected states between a block and the device. D = destination
  * context, S = source context, HOLD(slot, value) stores a resource pointer
- * (the block takes a reference, the device does not). */
-#define SB_XFER(D, S, HOLD) do {                                                  \
+ * (the block takes a reference; the device does for textures, streams and
+ * index buffers, as SetTexture/SetStreamSource/SetIndices do, but not for
+ * shaders and declarations; HOLDS is used for those). */
+#define SB_XFER(D, S, HOLD, HOLDS) do {                                                  \
     const d3d9_sb_mask_t *m = &sb->m;                                             \
     for (uint32_t i = 0; i < MAX_RENDER_STATES; i++)                              \
         if (m->rs[i]) (D)->render_states[i] = (S)->render_states[i];              \
@@ -178,10 +180,10 @@ static void sb_hold(uint32_t *slot, uint32_t obj) {
     if (m->svp)         (D)->software_vertex_processing = (S)->software_vertex_processing; \
     if (m->npatch)      (D)->n_patch_mode = (S)->n_patch_mode;                    \
     if (m->indices)     HOLD((D)->indices, (S)->indices);                         \
-    if (m->decl)        HOLD((D)->vertex_decl, (S)->vertex_decl);                 \
+    if (m->decl)        HOLDS((D)->vertex_decl, (S)->vertex_decl);                 \
     if (m->fvf)         (D)->fvf = (S)->fvf;                                      \
-    if (m->vs)          HOLD((D)->vertex_shader, (S)->vertex_shader);             \
-    if (m->ps)          HOLD((D)->pixel_shader, (S)->pixel_shader);               \
+    if (m->vs)          HOLDS((D)->vertex_shader, (S)->vertex_shader);             \
+    if (m->ps)          HOLDS((D)->pixel_shader, (S)->pixel_shader);               \
 } while (0)
 
 #define SB_HOLD_REF(slot, v)  sb_hold(&(slot), (v))
@@ -198,12 +200,12 @@ void sb9_release_held(d3d9_sb_ctx_t *sb) {
 
 void sb9_capture_state(d3d9_sb_ctx_t *sb, const d3d9_device_ctx_t *dev) {
     if (!sb || !dev) return;
-    SB_XFER(sb, dev, SB_HOLD_REF);
+    SB_XFER(sb, dev, SB_HOLD_REF, SB_HOLD_REF);
 }
 
 void sb9_apply_state(const d3d9_sb_ctx_t *sb, d3d9_device_ctx_t *dev) {
     if (!sb || !dev) return;
-    SB_XFER(dev, sb, SB_PLAIN);
+    SB_XFER(dev, sb, SB_HOLD_REF, SB_PLAIN);
 }
 
 /* ------------------------------------------------------------- recording */
@@ -310,7 +312,7 @@ void sb9_Capture(void) {
     uint32_t self = A32(0);
     d3d9_sb_ctx_t *sb = (d3d9_sb_ctx_t *)OBJ_CTX(self);
     d3d9_device_ctx_t *dev = sb ? (d3d9_device_ctx_t *)OBJ_CTX(sb->device) : NULL;
-    if (!sb || !dev || dev->recording_state_block) RET(D3DERR_INVALIDCALL, 1);
+    if (!sb || !dev || dev->recording_state_block) FAIL_RET(D3DERR_INVALIDCALL, 1);
     sb9_capture_state(sb, dev);
     RET(D3D_OK, 1);
 }
@@ -319,7 +321,7 @@ void sb9_Apply(void) {
     uint32_t self = A32(0);
     d3d9_sb_ctx_t *sb = (d3d9_sb_ctx_t *)OBJ_CTX(self);
     d3d9_device_ctx_t *dev = sb ? (d3d9_device_ctx_t *)OBJ_CTX(sb->device) : NULL;
-    if (!sb || !dev || dev->recording_state_block) RET(D3DERR_INVALIDCALL, 1);
+    if (!sb || !dev || dev->recording_state_block) FAIL_RET(D3DERR_INVALIDCALL, 1);
     sb9_apply_state(sb, dev);
     /* Bulk state changes bypass the setters, so re-synchronise the backend. */
     d3d9_device_push_backend(dev);

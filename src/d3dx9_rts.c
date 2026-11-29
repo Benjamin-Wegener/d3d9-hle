@@ -224,13 +224,13 @@ void dxr_BeginScene(void) {
 
     if (!surf || rs->dst_surface) {
         fprintf(stderr, "[d3dx9] ID3DXRenderToSurface::BeginScene: NULL or busy\n");
-        RET(D3DERR_INVALIDCALL, 3);
+        FAIL_RET(D3DERR_INVALIDCALL, 3);
     }
     hr = surface_desc(surf, &sd);
     if (hr != D3D_OK) RET(hr, 3);
     if (sd.Format != rs->format || sd.Width != rs->width || sd.Height != rs->height) {
         fprintf(stderr, "[d3dx9] ID3DXRenderToSurface::BeginScene: surface mismatch\n");
-        RET(D3DERR_INVALIDCALL, 3);
+        FAIL_RET(D3DERR_INVALIDCALL, 3);
     }
     if (vpva) {
         memcpy(&vp, hle_ptr(vpva), sizeof vp);
@@ -239,7 +239,7 @@ void dxr_BeginScene(void) {
             !(sd.Usage & D3DUSAGE_RENDERTARGET) &&
                 (vp.X || vp.Y || vp.Width != rs->width || vp.Height != rs->height)) {
             fprintf(stderr, "[d3dx9] ID3DXRenderToSurface::BeginScene: bad viewport\n");
-            RET(D3DERR_INVALIDCALL, 3);
+            FAIL_RET(D3DERR_INVALIDCALL, 3);
         }
     }
     hr = capture_state(rs);
@@ -311,7 +311,7 @@ void dxr_EndScene(void) {
     uint32_t hr;
     if (!rs->in_scene) {
         fprintf(stderr, "[d3dx9] ID3DXRenderToSurface::EndScene: no active scene\n");
-        RET(D3DERR_INVALIDCALL, 2);
+        FAIL_RET(D3DERR_INVALIDCALL, 2);
     }
     hr = vcall("IDirect3DDevice9::EndScene", 1, (uint32_t[]){ rs->device });
     if (rs->temp_rt) {
@@ -362,7 +362,7 @@ void s_D3DXCreateRenderToSurface(void) {
     uint32_t hr;
     if (!dev || !out) {
         fprintf(stderr, "[d3dx9] D3DXCreateRenderToSurface: NULL device or out\n");
-        RET(D3DERR_INVALIDCALL, 7);
+        FAIL_RET(D3DERR_INVALIDCALL, 7);
     }
     MEM32(out) = 0;
     if (!g_vt_rts) g_vt_rts = hle_com_vtable(rts_methods);

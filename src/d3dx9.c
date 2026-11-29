@@ -10,6 +10,7 @@
  * row vectors (v' = v * M), as D3DX does.
  */
 #include <string.h>
+#include "d3d9_hle.h"
 #include "win32hle.h"
 void d3d_QueryInterface(void);
 #include "d3dx9_math.h"
@@ -569,7 +570,7 @@ static void s_D3DXCreateTextureFromFileInMemoryEx(void) {
     if (A32(11) != 0) {
         uint32_t pp = A32(14);
         if (pp) MEM32(pp) = 0;
-        RET(D3DERR_NOTAVAILABLE, 15);
+        FAIL_RET(D3DERR_NOTAVAILABLE, 15);
     }
     uint32_t tex = 0;
     uint32_t hr = d3dx9_texture_create_from_file_memory(A32(0), APTR(1), A32(2),

@@ -74,9 +74,9 @@ static int guid_matches(const uint8_t *b, const char *txt) {
  * implements is read off its vtable (slot 0's registered name). */
 void d3d_QueryInterface(void) {                         /* (this, riid, &out) */
     uint32_t self = A32(0), riid = A32(1), ppv = A32(2);
-    if (!ppv) RET(D3DERR_INVALIDCALL, 3);
+    if (!ppv) FAIL_RET(D3DERR_INVALIDCALL, 3);
     MEM32(ppv) = 0;
-    if (!riid) RET(D3DERR_INVALIDCALL, 3);
+    if (!riid) FAIL_RET(D3DERR_INVALIDCALL, 3);
     const uint8_t *iid = (const uint8_t *)hle_ptr(riid);
     int yes = guid_matches(iid, IID_UNKNOWN_TXT);
     const char *n0 = hle_name(MEM32(MEM32(self)));
@@ -91,7 +91,11 @@ void d3d_QueryInterface(void) {                         /* (this, riid, &out) */
         }
     }
     if (!yes) {
-        fprintf(stderr, "[d3d9] %s: interface not supported\n", n0 ? n0 : "QueryInterface");
+        fprintf(stderr, "[d3d9] ERROR %s: interface not supported, IID %08X-%04X-%04X-%02X%02X-%02X%02X%02X%02X%02X%02X\n",
+                n0 ? n0 : "QueryInterface",
+                (unsigned)(iid[0] | iid[1] << 8 | iid[2] << 16 | (uint32_t)iid[3] << 24),
+                (unsigned)(iid[4] | iid[5] << 8), (unsigned)(iid[6] | iid[7] << 8),
+                iid[8], iid[9], iid[10], iid[11], iid[12], iid[13], iid[14], iid[15]);
         RET(E_NOINTERFACE_, 3);
     }
     MEM32(ppv) = self;
@@ -129,27 +133,27 @@ void d3d9_free_obj(uint32_t obj) {
 
 void d3d_res_SetPrivateData(void) {                     /* (this, refguid, pData, SizeOfData, Flags) */
     uint32_t self = A32(0), guid = A32(1), data = A32(2), size = A32(3), flags = A32(4);
-    if (!guid || !data || (flags & ~D3DSPD_IUNKNOWN_)) RET(D3DERR_INVALIDCALL, 5);
-    if ((flags & D3DSPD_IUNKNOWN_) && size != 4) RET(D3DERR_INVALIDCALL, 5);
+    if (!guid || !data || (flags & ~D3DSPD_IUNKNOWN_)) FAIL_RET(D3DERR_INVALIDCALL, 5);
+    if ((flags & D3DSPD_IUNKNOWN_) && size != 4) FAIL_RET(D3DERR_INVALIDCALL, 5);
     const uint8_t *g = (const uint8_t *)hle_ptr(guid);
     int old = pd_find(self, g);
     if (old >= 0) pd_drop(old);
     if (g_npd == g_cap_pd) {
         int nc = g_cap_pd ? g_cap_pd * 2 : 16;
         pd_t *n = (pd_t *)realloc(g_pd, (size_t)nc * sizeof(pd_t));
-        if (!n) RET(D3DERR_OUTOFVIDEOMEMORY, 5);
+        if (!n) FAIL_RET(D3DERR_OUTOFVIDEOMEMORY, 5);
         g_pd = n; g_cap_pd = nc;
     }
     pd_t *p = &g_pd[g_npd];
     p->obj = self; memcpy(p->guid, g, 16); p->flags = flags; p->size = size; p->data = 0;
     if (flags & D3DSPD_IUNKNOWN_) {
         uint32_t u = MEM32(data);
-        if (!u) RET(D3DERR_INVALIDCALL, 5);
+        if (!u) FAIL_RET(D3DERR_INVALIDCALL, 5);
         MEM32(u + 4)++;                      /* the block holds a reference */
         p->data = u;
     } else {
         void *copy = hle_alloc(size ? size : 1);
-        if (!copy) RET(D3DERR_OUTOFVIDEOMEMORY, 5);
+        if (!copy) FAIL_RET(D3DERR_OUTOFVIDEOMEMORY, 5);
         memcpy(copy, hle_ptr(data), size);
         p->data = hle_va(copy);
     }
@@ -159,12 +163,12 @@ void d3d_res_SetPrivateData(void) {                     /* (this, refguid, pData
 
 void d3d_res_GetPrivateData(void) {                     /* (this, refguid, pData, pSizeOfData) */
     uint32_t self = A32(0), guid = A32(1), data = A32(2), psize = A32(3);
-    if (!guid || !psize) RET(D3DERR_INVALIDCALL, 4);
+    if (!guid || !psize) FAIL_RET(D3DERR_INVALIDCALL, 4);
     int i = pd_find(self, (const uint8_t *)hle_ptr(guid));
-    if (i < 0) RET(D3DERR_NOTFOUND, 4);
+    if (i < 0) FAIL_RET(D3DERR_NOTFOUND, 4);
     pd_t *p = &g_pd[i];
     uint32_t have = MEM32(psize);
-    if (have < p->size || !data) { MEM32(psize) = p->size; RET(D3DERR_MOREDATA, 4); }
+    if (have < p->size || !data) { MEM32(psize) = p->size; FAIL_RET(D3DERR_MOREDATA, 4); }
     if (p->flags & D3DSPD_IUNKNOWN_) { MEM32(data) = p->data; MEM32(p->data + 4)++; }
     else memcpy(hle_ptr(data), hle_ptr(p->data), p->size);
     MEM32(psize) = p->size;
@@ -173,9 +177,9 @@ void d3d_res_GetPrivateData(void) {                     /* (this, refguid, pData
 
 void d3d_res_FreePrivateData(void) {                    /* (this, refguid) */
     uint32_t self = A32(0), guid = A32(1);
-    if (!guid) RET(D3DERR_INVALIDCALL, 2);
+    if (!guid) FAIL_RET(D3DERR_INVALIDCALL, 2);
     int i = pd_find(self, (const uint8_t *)hle_ptr(guid));
-    if (i < 0) RET(D3DERR_NOTFOUND, 2);
+    if (i < 0) FAIL_RET(D3DERR_NOTFOUND, 2);
     pd_drop(i);
     RET(D3D_OK, 2);
 }

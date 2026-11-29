@@ -54,7 +54,8 @@ int main(void) {
     v[1]=cv(32.0f, 0.0f,0xFFFF0000u);
     v[2]=cv( 0.0f,32.0f,0xFFFF0000u);
     call("IDirect3DVertexBuffer9::Unlock",1,(uint32_t[]){*pvb});
-    call("IDirect3DDevice9::SetStreamSource",5,(uint32_t[]){dev,0,*pvb,0,sz});
+    /* Stride is bytes per vertex, not the size of the whole buffer. */
+    call("IDirect3DDevice9::SetStreamSource",5,(uint32_t[]){dev,0,*pvb,0,sizeof(V)});
     call("IDirect3DDevice9::SetFVF",2,(uint32_t[]){dev,0x44u /* XYZRHW|DIFFUSE */});
 
     call("IDirect3DDevice9::SetRenderState",3,(uint32_t[]){dev,7 /*ZENABLE*/,0});

@@ -1,4 +1,5 @@
 #include <stdio.h>
+#include "d3d9_hle.h"
 #include <stdlib.h>
 #include <string.h>
 #include "win32hle.h"
@@ -80,7 +81,7 @@ static void font_ensure_ttf(font_state_t *fs) {
 /* Exactly one RET per shim. Incrementing the refcount directly is deliberate:
  * hle_com_AddRef() is itself a RET-shim, calling it here would pop the stack
  * twice (the d3dx-matrixstack rejection of 52d11ead was this exact bug). */
-void f_QueryInterface(void) { uint32_t self=A32(0), ppv=A32(2); (void)A32(1); if(!ppv) RET(D3DERR_INVALIDCALL,3); MEM32(ppv)=self; MEM32(self+4)++; RET(D3D_OK,3); }
+void f_QueryInterface(void) { uint32_t self=A32(0), ppv=A32(2); (void)A32(1); if(!ppv) FAIL_RET(D3DERR_INVALIDCALL,3); MEM32(ppv)=self; MEM32(self+4)++; RET(D3D_OK,3); }
 void f_AddRef(void) { uint32_t self=A32(0); MEM32(self+4)++; RET(MEM32(self+4),1); }
 void f_Release(void) { uint32_t self=A32(0); uint32_t n=--MEM32(self+4); if(!n) hle_com_free(self); RET(n,1); }
 
@@ -266,7 +267,7 @@ void f_DrawTextW(void) {
 /* Slot 3: GetDevice(this, ppDevice) -> HRESULT. Wine adds a reference. */
 void f_GetDevice(void) {
     uint32_t self=A32(0), pp=A32(1);
-    if (!pp) RET(D3DERR_INVALIDCALL,2);
+    if (!pp) FAIL_RET(D3DERR_INVALIDCALL,2);
     uint32_t dev = FS(self)->device;
     MEM32(pp) = dev;
     if (dev) MEM32(dev + 4)++;
@@ -299,14 +300,14 @@ static void write_desc(font_state_t *fs, uint8_t *d, int wide) {
 
 void f_GetDescA(void) {
     uint32_t self=A32(0), pDesc=A32(1);
-    if (!pDesc) RET(D3DERR_INVALIDCALL,2);
+    if (!pDesc) FAIL_RET(D3DERR_INVALIDCALL,2);
     write_desc(FS(self), (uint8_t *)hle_ptr(pDesc), 0);
     RET(D3D_OK,2);
 }
 
 void f_GetDescW(void) {
     uint32_t self=A32(0), pDesc=A32(1);
-    if (!pDesc) RET(D3DERR_INVALIDCALL,2);
+    if (!pDesc) FAIL_RET(D3DERR_INVALIDCALL,2);
     write_desc(FS(self), (uint8_t *)hle_ptr(pDesc), 1);
     RET(D3D_OK,2);
 }
@@ -380,23 +381,23 @@ void f_GetDC(void) {
 }
 void f_GetGlyphData(void) {
     fprintf(stderr, "[d3dx9] ID3DXFont::GetGlyphData: glyph atlas not available\n");
-    RET(D3DERR_INVALIDCALL,5);
+    FAIL_RET(D3DERR_INVALIDCALL,5);
 }
 void f_PreloadCharacters(void) {
     fprintf(stderr, "[d3dx9] ID3DXFont::PreloadCharacters: glyph atlas not available\n");
-    RET(D3DERR_INVALIDCALL,3);
+    FAIL_RET(D3DERR_INVALIDCALL,3);
 }
 void f_PreloadGlyphs(void) {
     fprintf(stderr, "[d3dx9] ID3DXFont::PreloadGlyphs: glyph atlas not available\n");
-    RET(D3DERR_INVALIDCALL,3);
+    FAIL_RET(D3DERR_INVALIDCALL,3);
 }
 void f_PreloadTextA(void) {
     fprintf(stderr, "[d3dx9] ID3DXFont::PreloadTextA: glyph atlas not available\n");
-    RET(D3DERR_INVALIDCALL,3);
+    FAIL_RET(D3DERR_INVALIDCALL,3);
 }
 void f_PreloadTextW(void) {
     fprintf(stderr, "[d3dx9] ID3DXFont::PreloadTextW: glyph atlas not available\n");
-    RET(D3DERR_INVALIDCALL,3);
+    FAIL_RET(D3DERR_INVALIDCALL,3);
 }
 
 /* Slots 16/17: real device-resource lifecycle, not OK stubs. */
@@ -474,7 +475,7 @@ void s_D3DXCreateFontA(void) {
     const char *face = (const char *)hle_ptr(A32(10));
     uint32_t pp=A32(11);
     /* Wine D3DXCreateFontA: !device || !font -> D3DERR_INVALIDCALL. */
-    if (!dev || !pp) { RET(D3DERR_INVALIDCALL, 12); return; }
+    if (!dev || !pp) { FAIL_RET(D3DERR_INVALIDCALL, 12); return; }
     MEM32(pp) = create_font_obj(dev, height, width, weight, mipLevels, italic, charSet, outPrec, quality, pitchFamily, face);
     RET(D3D_OK, 12);
 }
@@ -492,7 +493,7 @@ void s_D3DXCreateFontW(void) {
     uint8_t pitchFamily=(uint8_t)A32(9);
     const uint16_t *facew = (const uint16_t *)hle_ptr(A32(10));
     uint32_t pp=A32(11);
-    if (!dev || !pp) { RET(D3DERR_INVALIDCALL, 12); return; }
+    if (!dev || !pp) { FAIL_RET(D3DERR_INVALIDCALL, 12); return; }
     char face[128];
     face[0] = 0;
     utf16_to_utf8(facew, -1, face, sizeof face);
@@ -506,7 +507,7 @@ void s_D3DXCreateFontIndirectA(void) {
     uint32_t pDesc = A32(1);
     uint32_t pp = A32(2);
     /* Wine D3DXCreateFontIndirectA/W: !device || !desc || !font -> INVALIDCALL. */
-    if (!dev || !pDesc || !pp) { RET(D3DERR_INVALIDCALL, 3); return; }
+    if (!dev || !pDesc || !pp) { FAIL_RET(D3DERR_INVALIDCALL, 3); return; }
     uint8_t *d = (uint8_t *)hle_ptr(pDesc);
     int32_t height = *(int32_t *)(d + 0);
     uint32_t width = *(uint32_t *)(d + 4);
@@ -523,7 +524,7 @@ void s_D3DXCreateFontIndirectW(void) {
     uint32_t dev = A32(0);
     uint32_t pDesc = A32(1);
     uint32_t pp = A32(2);
-    if (!dev || !pDesc || !pp) { RET(D3DERR_INVALIDCALL, 3); return; }
+    if (!dev || !pDesc || !pp) { FAIL_RET(D3DERR_INVALIDCALL, 3); return; }
     uint8_t *d = (uint8_t *)hle_ptr(pDesc);
     int32_t height = *(int32_t *)(d + 0);
     uint32_t width = *(uint32_t *)(d + 4);

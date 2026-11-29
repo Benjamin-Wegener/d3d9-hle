@@ -6,6 +6,7 @@
 #include "win32hle.h"
 #include "host.h"
 #include "d3dx9_fxtext.h"
+#include "d3dx9_asm.h"
 
 const recomp_dispatch_entry_t recomp_dispatch_table[1];
 const uint32_t recomp_dispatch_count = 0;
@@ -48,7 +49,6 @@ int main(void)
     memset(&fx, 0, sizeof fx);
     int r = d3dx9_fxtext_parse(src1, &fx);
     ok("parse simple ok", r == 0);
-    if (r != 0) printf("DEBUG parse error line=%d [%s]\n", fx.error_line, fx.error);
     ok("param count", fx.param_count == 4); /* WorldViewProj, Intensity, Tex, Samp */
     ok("tech count", fx.tech_count == 1);
     ok("tech name", strcmp(fx.techniques[0].name, "T") == 0);
@@ -203,6 +203,94 @@ int main(void)
     if (r == 0) ok("truncated name is NUL-terminated", strlen(fxl.params[0].name) < sizeof fxl.params[0].name);
     d3dx9_fxtext_free(&fxl);
 
+    /* ---- ternary / logical operators must not choke the lexer (Lauf 29) ---- */
+    const char *srcops =
+        "float4 PS(float2 uv : TEXCOORD0) : COLOR {\n"
+        "  float a = uv.x < 1.0 ? 1.0 : 0.0;\n"
+        "  bool b = (a > 0.5 && uv.y != 0.0) || !true;\n"
+        "  int c = a ? (uv.x > 0.2 ? 1 : 0) : 2;\n"
+        "  return float4(a, b ? 1.0 : 0.0, c, 1.0);\n"
+        "}\n"
+        "technique T { pass P { PixelShader = compile ps_2_0 PS(); } }\n";
+    d3dx9_fx_effect fxops;
+    memset(&fxops, 0, sizeof fxops);
+    r = d3dx9_fxtext_parse(srcops, &fxops);
+    ok("ternary/logical operators lex ok", r == 0);
+    ok("ops: function body captured", fxops.function_count == 1 &&
+       strstr(fxops.functions[0].source, "?") != NULL);
+    d3dx9_fxtext_free(&fxops);
+
+    /* ---- annotations on technique and pass ---- */
+    const char *srcann =
+        "float4 PS() : COLOR { return 0; }\n"
+        "technique <string UIName = \"My Tech\";> T <int Order = 3;> {\n"
+        "  pass <string Desc = \"the pass\";> P {\n"
+        "    PixelShader = compile ps_2_0 PS();\n"
+        "  }\n"
+        "}\n";
+    d3dx9_fx_effect fxann;
+    memset(&fxann, 0, sizeof fxann);
+    r = d3dx9_fxtext_parse(srcann, &fxann);
+    ok("annotations parse ok", r == 0);
+    if (r == 0) {
+        ok("technique annotation captured",
+           strstr(fxann.techniques[0].annotation, "UIName") != NULL);
+        ok("pass annotation captured",
+           strstr(fxann.techniques[0].passes[0].annotation, "Desc") != NULL);
+    }
+    d3dx9_fxtext_free(&fxann);
+
+    /* ---- top-level struct definitions are captured for the shader unit ---- */
+    const char *srcstruct =
+        "struct In { float4 p : POSITION; };\n"
+        "struct Out { float4 p : POSITION; };\n"
+        "Out VS(In a) { Out o; o.p = a.p; return o; }\n"
+        "technique T { pass P { VertexShader = compile vs_1_1 VS(); } }\n";
+    d3dx9_fx_effect fxs;
+    memset(&fxs, 0, sizeof fxs);
+    r = d3dx9_fxtext_parse(srcstruct, &fxs);
+    ok("struct definitions parse ok", r == 0);
+    ok("two structs captured", fxs.struct_count == 2);
+    ok("struct source has body", fxs.struct_count >= 1 &&
+       strstr(fxs.structs[0].source, "POSITION") != NULL);
+    d3dx9_fxtext_free(&fxs);
+
+    /* ---- sampler state names are case-insensitive (D3DX) ---- */
+    const char *srclow =
+        "texture T;\n"
+        "sampler S = sampler_state { texture = <T>; minfilter = linear; "
+        "MAGFILTER = Linear; addressu = clamp; bordercolor = float4(1,0,0,1); };\n"
+        "float4 PS() : COLOR { return 0; }\n"
+        "technique T { pass P { pixelshader = compile ps_2_0 PS(); } }\n";
+    d3dx9_fx_effect fxlow;
+    memset(&fxlow, 0, sizeof fxlow);
+    r = d3dx9_fxtext_parse(srclow, &fxlow);
+    ok("lowercase sampler states parse", r == 0);
+    if (r == 0) {
+        d3dx9_fx_param *sp = find_param(&fxlow, "S");
+        ok("sampler captured", sp != NULL && sp->sampler_state_count >= 5);
+        if (sp) {
+            ok("MinFilter stored canonically", find_sampler_state(sp, "MinFilter") != NULL);
+            ok("BorderColor stored canonically", find_sampler_state(sp, "BorderColor") != NULL);
+        }
+    }
+    d3dx9_fxtext_free(&fxlow);
+
+    /* ---- #line directives attribute errors to the original file ---- */
+    const char *srcline =
+        "#line 1 \"effect.fx\"\n"
+        "#line 10 \"inc.fxh\"\n"
+        "bogus ;\n"
+        "#line 2 \"effect.fx\"\n"
+        "float Y = 1;\n";
+    d3dx9_fx_effect fxline;
+    memset(&fxline, 0, sizeof fxline);
+    r = d3dx9_fxtext_parse(srcline, &fxline);
+    ok("#line error is an error", r != 0);
+    ok("#line error names the include", strcmp(fxline.error_file, "inc.fxh") == 0);
+    ok("#line error keeps the line", fxline.error_line == 10);
+    d3dx9_fxtext_free(&fxline);
+
     /* ---- error cases ---- */
     const char *src4 = "float X = 1\ntechnique T { pass P { VertexShader = compile vs_1_1 V(); } }\n";
     d3dx9_fx_effect fx4;
@@ -228,6 +316,42 @@ int main(void)
     memset(&fx7, 0, sizeof fx7);
     r = d3dx9_fxtext_parse(NULL, &fx7);
     ok("NULL input is error", r != 0);
+
+    /* ---- inline assembly shader: `PixelShader = asm { ps.1.1 ... };` ---- */
+    {
+        const char *src8 =
+            "float4 VS(float4 p : POSITION) : POSITION { return p; }\n"
+            "technique A {\n"
+            "  pass p0 {\n"
+            "    VertexShader = compile vs_1_1 VS();\n"
+            "    PixelShader = asm {\n"
+            "      ps.1.1\n"
+            "      tex t0\n"
+            "      mul r0, t0, v0\n"
+            "    };\n"
+            "    ZEnable = true;\n"
+            "  }\n"
+            "}\n";
+        d3dx9_fx_effect fx8;
+        memset(&fx8, 0, sizeof fx8);
+        r = d3dx9_fxtext_parse(src8, &fx8);
+        ok("asm parse ok", r == 0);
+        d3dx9_fx_pass *p8 = fx8.tech_count ? &fx8.techniques[0].passes[0] : NULL;
+        ok("asm has ps", p8 && p8->has_ps && p8->ps.asm_src != NULL);
+        ok("asm vs still compiled", p8 && p8->has_vs && !p8->vs.asm_src && strcmp(p8->vs.entry, "VS") == 0);
+        ok("asm body kept", p8 && p8->ps.asm_src && strstr(p8->ps.asm_src, "mul r0, t0, v0") != NULL);
+        ok("asm following state", p8 && p8->state_count == 1 && strcmp(p8->states[0].key, "ZEnable") == 0);
+        if (p8 && p8->ps.asm_src) {
+            uint32_t *w = NULL, n = 0; char err[256] = { 0 };
+            int rc = d3dx9_assemble(p8->ps.asm_src, (uint32_t)strlen(p8->ps.asm_src), &w, &n, err, sizeof err);
+            ok("asm body assembles", rc == 0 && w && n >= 2);
+            if (rc != 0) printf("  asm error: %s\n", err);
+            ok("asm version ps_1_1", w && w[0] == 0xFFFF0101u);
+            ok("asm end token", w && n && w[n - 1] == 0x0000FFFFu);
+            free(w);
+        }
+        d3dx9_fxtext_free(&fx8);
+    }
 
     if (!fails) printf("d3dx9_fxtext_selftest: all checks passed\n");
     return fails != 0;

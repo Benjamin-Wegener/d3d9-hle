@@ -19,6 +19,7 @@
  * real cache optimiser and are refused with an error rather than pretended.
  */
 #include <stdio.h>
+#include "d3d9_hle.h"
 #include <stdlib.h>
 #include <string.h>
 #include <math.h>
@@ -597,12 +598,12 @@ void mesh_DrawSubset(void) {
 void mesh_GetVertexBuffer(void) {   /* (this, ppVB) */
     if (A32(1)) MEM32(A32(1)) = 0;
     note("ID3DXMesh::GetVertexBuffer", "not implemented: the mesh keeps its vertices in system memory, use LockVertexBuffer");
-    RET(D3DERR_NOTAVAILABLE, 2);
+    FAIL_RET(D3DERR_NOTAVAILABLE, 2);
 }
 void mesh_GetIndexBuffer(void) {
     if (A32(1)) MEM32(A32(1)) = 0;
     note("ID3DXMesh::GetIndexBuffer", "not implemented: the mesh keeps its indices in system memory, use LockIndexBuffer");
-    RET(D3DERR_NOTAVAILABLE, 2);
+    FAIL_RET(D3DERR_NOTAVAILABLE, 2);
 }
 
 static uint32_t lock_buf(uint32_t *flag, uint32_t va, uint32_t pp) {   /* (Flags is ignored: system memory) */

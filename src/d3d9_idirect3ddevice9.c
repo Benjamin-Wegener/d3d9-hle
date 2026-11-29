@@ -1,17 +1,54 @@
+#include <stdlib.h>
+#include <string.h>
+#include <time.h>
+#include <sys/stat.h>
+#include <unistd.h>
 #include "d3d9_internal.h"
+#include "d3d9_shader.h"
 #include "d3d9_ffp.h"
 #include "d3d9_prim.h"
 #include "d3d9_metal.h"
+#include "d3d9_caps.h"
+/* Bindings hold a reference, as D3D9 does: SetTexture, SetStreamSource and
+ * SetIndices AddRef the new object and Release the one they replace. Without
+ * it, a program that releases a buffer after binding it leaves the device
+ * pointing at freed memory, and those draws are refused. */
+static void bind_ref(uint32_t o) { if (o) MEM32(o + 4)++; }
+static void bind_unref(uint32_t o) {
+    if (!o) return;
+    uint32_t a[1] = { o };
+    hle_call_guest(MEM32(MEM32(o) + 8u), 1, a);      /* slot 2 = Release */
+}
+
 
 /* The Metal implementation lives in d3d9_metal.m, which the mock-GPU selftests
  * do not link. A weak fallback keeps those builds linkable; the real .m
  * definition overrides it in the game. */
+/* Mock-GPU selftests do not link d3d9_metal.m: the FPS/buffer diagnostic gets
+ * a silent zero there instead of an unresolved symbol. */
+__attribute__((weak)) uint64_t hle_d3d9_metal_buffer_stats(uint64_t *copies) {
+    if (copies) *copies = 0;
+    return 0;
+}
 __attribute__((weak)) uint64_t hle_d3d9_metal_working_set_bytes(void) { return 0; }
+__attribute__((weak)) void hle_d3d9_metal_set_vertex_streams(void *const *bufs, const uint32_t *offsets, const uint32_t *strides) {
+    (void)bufs; (void)offsets; (void)strides;
+}
 /* Mock-GPU selftests do not link d3d9_metal.m either; keep Present linkable. */
 __attribute__((weak)) void hle_d3d9_metal_set_present_params(const int32_t src[4],
                                                              const int32_t dst[4],
                                                              uint32_t fullscreen)
 { (void)src; (void)dst; (void)fullscreen; }
+
+/* Redundant-state fast path: the counters make the optimisation observable to
+ * selftests without adding any debug output to the guest-facing API. */
+static d3d9_state_cache_counters_t g_state_cache;
+const d3d9_state_cache_counters_t *d3d9_state_cache_counters(void) {
+    return &g_state_cache;
+}
+void d3d9_state_cache_reset(void) {
+    memset(&g_state_cache, 0, sizeof g_state_cache);
+}
 
 /* D3DRENDERSTATETYPE / D3DBLEND / D3DCULL / D3DCMP values, public D3D9 enums. */
 #define D3DRS_ZENABLE         7u
@@ -26,6 +63,7 @@ __attribute__((weak)) void hle_d3d9_metal_set_present_params(const int32_t src[4
 #define D3DRS_FOGSTART       36u
 #define D3DRS_FOGEND         37u
 #define D3DRS_FOGDENSITY     38u
+#define D3DRS_RANGEFOGENABLE 48u
 #define D3DRS_SPECULARENABLE 29u
 #define D3DRS_LIGHTING       137u
 #define D3DRS_AMBIENT        139u
@@ -42,6 +80,11 @@ __attribute__((weak)) void hle_d3d9_metal_set_present_params(const int32_t src[4
 #define D3DRS_DESTBLEND      20u
 #define D3DRS_ALPHABLENDENABLE 27u
 #define D3DRS_SCISSORTESTENABLE 174u
+/* D3DTEXTUREFILTERTYPE (public d3d9types.h). StretchRect accepts NONE, POINT
+ * and LINEAR; anything else is rejected below instead of being ignored. */
+#define D3DTEXF_NONE          0u
+#define D3DTEXF_POINT         1u
+#define D3DTEXF_LINEAR        2u
 #define D3DBLEND_SRCALPHA     5u
 #define D3DBLEND_INVSRCALPHA  6u
 #define D3DCULL_NONE          1u
@@ -66,6 +109,8 @@ __attribute__((weak)) void hle_d3d9_metal_set_present_params(const int32_t src[4
 static void apply_render_state(const d3d9_device_ctx_t *ctx) {
     if (!hle_d3d9_gpu || !hle_d3d9_gpu->set_render_state) return;
     const uint32_t *rs = ctx->render_states;
+    if (hle_d3d9_gpu->set_blend_op)
+        hle_d3d9_gpu->set_blend_op(rs[D3DRS_BLENDOP] ? rs[D3DRS_BLENDOP] : D3DBLENDOP_ADD);
     hle_d3d9_gpu->set_render_state(
         rs[D3DRS_ALPHABLENDENABLE],
         rs[D3DRS_SRCBLEND] ? rs[D3DRS_SRCBLEND] : D3DBLEND_SRCALPHA,
@@ -73,7 +118,25 @@ static void apply_render_state(const d3d9_device_ctx_t *ctx) {
         rs[D3DRS_ZENABLE], rs[D3DRS_ZWRITEENABLE],
         rs[D3DRS_ZFUNC] ? rs[D3DRS_ZFUNC] : D3DCMP_LESSEQUAL,
         rs[D3DRS_CULLMODE], rs[D3DRS_SCISSORTESTENABLE],
-        (const int32_t *)&ctx->scissor_rect);
+        (const int32_t *)&ctx->scissor_rect,
+        /* D3DRS_COLORWRITEENABLE=0 is a valid public mask: protect all
+         * colour channels. Device creation seeds the documented 0xF default,
+         * so pass the value through instead of treating 0 as "unset". */
+        rs[D3DRS_COLORWRITEENABLE]);
+    if (hle_d3d9_gpu->set_stencil_state) {
+        hle_d3d9_gpu->set_stencil_state(
+            rs[D3DRS_STENCILENABLE],
+            rs[D3DRS_STENCILFUNC] ? rs[D3DRS_STENCILFUNC] : D3DCMP_ALWAYS,
+            rs[D3DRS_STENCILREF], rs[D3DRS_STENCILMASK], rs[D3DRS_STENCILWRITEMASK],
+            rs[D3DRS_STENCILFAIL] ? rs[D3DRS_STENCILFAIL] : D3DSTENCILOP_KEEP,
+            rs[D3DRS_STENCILZFAIL] ? rs[D3DRS_STENCILZFAIL] : D3DSTENCILOP_KEEP,
+            rs[D3DRS_STENCILPASS] ? rs[D3DRS_STENCILPASS] : D3DSTENCILOP_KEEP,
+            rs[D3DRS_TWOSIDEDSTENCILMODE],
+            rs[D3DRS_CCW_STENCILFUNC] ? rs[D3DRS_CCW_STENCILFUNC] : D3DCMP_ALWAYS,
+            rs[D3DRS_CCW_STENCILFAIL] ? rs[D3DRS_CCW_STENCILFAIL] : D3DSTENCILOP_KEEP,
+            rs[D3DRS_CCW_STENCILZFAIL] ? rs[D3DRS_CCW_STENCILZFAIL] : D3DSTENCILOP_KEEP,
+            rs[D3DRS_CCW_STENCILPASS] ? rs[D3DRS_CCW_STENCILPASS] : D3DSTENCILOP_KEEP);
+    }
     if (hle_d3d9_gpu->set_clip_planes) {
         uint32_t mask = rs[D3DRS_CLIPPLANEENABLE] & ((1u << D3D9_MAX_CLIP_PLANES) - 1u);
         hle_d3d9_gpu->set_clip_planes((const float (*)[4])ctx->clip_planes, mask);
@@ -84,6 +147,19 @@ static void apply_render_state(const d3d9_device_ctx_t *ctx) {
  * copied (not borrowed) so the backend can upload them to both Metal stages. */
 static void apply_shader_resources(const d3d9_device_ctx_t *ctx) {
     if (!hle_d3d9_gpu) return;
+    if (hle_d3d9_metal_is_active()) {
+        void *bufs[8] = { 0 };
+        uint32_t offs[8] = { 0 }, strides[8] = { 0 };
+        for (uint32_t i = 1; i < 8 && i < MAX_STREAMS; i++) {
+            if (!ctx->streams[i].vb) continue;
+            d3d9_vb_ctx_t *vc = (d3d9_vb_ctx_t *)OBJ_CTX(ctx->streams[i].vb);
+            if (!vc) continue;
+            bufs[i] = vc->gpu_buf;
+            offs[i] = ctx->streams[i].offset;
+            strides[i] = ctx->streams[i].stride;
+        }
+        hle_d3d9_metal_set_vertex_streams(bufs, offs, strides);
+    }
     if (hle_d3d9_gpu->set_vertex_decl && ctx->vertex_decl) {
         d3d9_decl_ctx_t *d = (d3d9_decl_ctx_t *)OBJ_CTX(ctx->vertex_decl);
         if (d) hle_d3d9_gpu->set_vertex_decl(d->elements, d->num_elements);
@@ -111,6 +187,7 @@ static void *gpu_texture_of(uint32_t tex) {
 /* Re-synchronise the GPU backend with the device's current state. Setters
  * already update the backend eagerly, but a StateBlock::Apply changes device
  * state in bulk, so the same state has to be pushed again afterwards. */
+
 void d3d9_device_push_backend(const d3d9_device_ctx_t *ctx) {
     if (!ctx || !hle_d3d9_gpu) return;
     apply_render_state(ctx);
@@ -129,6 +206,13 @@ void d3d9_device_push_backend(const d3d9_device_ctx_t *ctx) {
             hle_d3d9_gpu->set_sampler(i, gpu_texture_of(ctx->textures[i]));
         }
     }
+    /* Sampler states are deliberately NOT pushed here. Unlike render states
+     * and textures they are not per-stage in the Metal backend: one global
+     * MTLSamplerState is used for all stages, and SetSamplerState ignores its
+     * stage. A bulk loop over all stages would let the last stage (usually its
+     * untouched defaults) overwrite the sampler that the program last selected.
+     * Leaving the global sampler untouched on StateBlock::Apply keeps the
+     * original behaviour, which this optimisation must not change. */
 }
 
 /* =========================================================================
@@ -138,7 +222,7 @@ void d3d9_device_push_backend(const d3d9_device_ctx_t *ctx) {
 void dev9_QueryInterface(void) {
     uint32_t self = A32(0);
     uint32_t ppv = A32(2);
-    if (!ppv) RET(D3DERR_INVALIDCALL, 3);
+    if (!ppv) FAIL_RET(D3DERR_INVALIDCALL, 3);
     MEM32(ppv) = self;
     MEM32(self + 4)++;
     RET(D3D_OK, 3);
@@ -207,9 +291,9 @@ void dev9_EvictManagedResources(void) { RET(D3D_OK, 1); }
 void dev9_GetDirect3D(void) {
     uint32_t self = A32(0);
     uint32_t ppOut = A32(1);
-    if (!ppOut) RET(D3DERR_INVALIDCALL, 2);
+    if (!ppOut) FAIL_RET(D3DERR_INVALIDCALL, 2);
     d3d9_device_ctx_t *ctx = (d3d9_device_ctx_t *)OBJ_CTX(self);
-    if (!ctx) RET(D3DERR_INVALIDCALL, 2);
+    if (!ctx) FAIL_RET(D3DERR_INVALIDCALL, 2);
 
     uint32_t out = ctx->d3d9_obj;
     if (MEM32(self) != g_vt_device9) {
@@ -226,7 +310,7 @@ void dev9_GetDirect3D(void) {
 
 void dev9_GetDeviceCaps(void) {
     uint32_t pCaps = A32(1);
-    if (!pCaps) RET(D3DERR_INVALIDCALL, 2);
+    if (!pCaps) FAIL_RET(D3DERR_INVALIDCALL, 2);
     D3DCAPS9 *c = (D3DCAPS9 *)hle_ptr(pCaps);
     fill_device_caps(c);
     RET(D3D_OK, 2);
@@ -234,7 +318,7 @@ void dev9_GetDeviceCaps(void) {
 
 void dev9_GetDisplayMode(void) {
     uint32_t pMode = A32(2);
-    if (!pMode) RET(D3DERR_INVALIDCALL, 3);
+    if (!pMode) FAIL_RET(D3DERR_INVALIDCALL, 3);
     uint32_t self = A32(0);
     d3d9_device_ctx_t *ctx = (d3d9_device_ctx_t *)OBJ_CTX(self);
 
@@ -249,7 +333,7 @@ void dev9_GetDisplayMode(void) {
 void dev9_GetCreationParameters(void) {
     uint32_t self = A32(0);
     uint32_t pParams = A32(1);
-    if (!pParams) RET(D3DERR_INVALIDCALL, 2);
+    if (!pParams) FAIL_RET(D3DERR_INVALIDCALL, 2);
     d3d9_device_ctx_t *ctx = (d3d9_device_ctx_t *)OBJ_CTX(self);
 
     /* D3DDEVICE_CREATION_PARAMETERS: AdapterOrdinal (4), DeviceType (4), hFocusWindow (4), BehaviorFlags (4) */
@@ -268,10 +352,10 @@ void dev9_SetCursorProperties(void) {
     uint32_t pCursorBitmap = A32(3);
     if (!pCursorBitmap) {
         fprintf(stderr, "[d3d9] SetCursorProperties: NULL pCursorBitmap\n");
-        RET(D3DERR_INVALIDCALL, 4);
+        FAIL_RET(D3DERR_INVALIDCALL, 4);
     }
     fprintf(stderr, "[d3d9] SetCursorProperties: no hardware cursor in HLE\n");
-    RET(D3DERR_NOTAVAILABLE, 4);
+    FAIL_RET(D3DERR_NOTAVAILABLE, 4);
 }
 void dev9_SetCursorPosition(void) {
     /* Public D3D9 docs: void SetCursorPosition(UINT X, UINT Y, DWORD Flags).
@@ -316,17 +400,24 @@ void dev9_CreateAdditionalSwapChain(void) {
     uint32_t self = A32(0);
     uint32_t pParams = A32(1);
     uint32_t ppSwap = A32(2);
-    if (!pParams || !ppSwap) RET(D3DERR_INVALIDCALL, 3);
+    if (!pParams || !ppSwap) FAIL_RET(D3DERR_INVALIDCALL, 3);
     d3d9_device_ctx_t *ctx = (d3d9_device_ctx_t *)OBJ_CTX(self);
-    if (!ctx) RET(D3DERR_INVALIDCALL, 3);
-    if (ctx->num_extra >= 15) RET(D3DERR_OUTOFVIDEOMEMORY, 3);
+    if (!ctx) FAIL_RET(D3DERR_INVALIDCALL, 3);
+    if (ctx->num_extra >= 15) FAIL_RET(D3DERR_OUTOFVIDEOMEMORY, 3);
 
     D3DPRESENT_PARAMETERS pp;
     memcpy(&pp, hle_ptr(pParams), sizeof(D3DPRESENT_PARAMETERS));
+    if (!d3d9_vsync_interval_valid(pp.PresentationInterval, pp.Windowed)) {
+        fprintf(stderr, "[d3d9] CreateAdditionalSwapChain: PresentationInterval 0x%X invalid\n",
+                pp.PresentationInterval);
+        FAIL_RET(D3DERR_INVALIDCALL, 3);
+    }
     uint32_t sc = create_swapchain_internal(ctx);
     d3d9_swapchain_ctx_t *sctx = (d3d9_swapchain_ctx_t *)OBJ_CTX(sc);
     if (sctx) {
         sctx->pp = pp;
+        sctx->vsync_period_ns = d3d9_vsync_period_ns(pp.PresentationInterval, 60u);
+        sctx->vsync_next_ns = 0u;
         uint32_t w = pp.BackBufferWidth ? pp.BackBufferWidth : D3D9_DEFAULT_WIDTH;
         uint32_t h = pp.BackBufferHeight ? pp.BackBufferHeight : D3D9_DEFAULT_HEIGHT;
         uint32_t fmt = pp.BackBufferFormat ? pp.BackBufferFormat : D3DFMT_A8R8G8B8;
@@ -343,13 +434,13 @@ void dev9_GetSwapChain(void) {
     uint32_t self = A32(0);
     uint32_t iSwap = A32(1);
     uint32_t ppSwap = A32(2);
-    if (!ppSwap) RET(D3DERR_INVALIDCALL, 3);
+    if (!ppSwap) FAIL_RET(D3DERR_INVALIDCALL, 3);
     d3d9_device_ctx_t *ctx = (d3d9_device_ctx_t *)OBJ_CTX(self);
-    if (!ctx) RET(D3DERR_INVALIDCALL, 3);
+    if (!ctx) FAIL_RET(D3DERR_INVALIDCALL, 3);
     uint32_t total = 1 + ctx->num_extra;
     if (iSwap >= total) {
         MEM32(ppSwap) = 0;
-        RET(D3DERR_INVALIDCALL, 3);
+        FAIL_RET(D3DERR_INVALIDCALL, 3);
     }
     uint32_t sc = get_swapchain_ptr(ctx, iSwap);
     ensure_swapchain_defaults(ctx, sc);
@@ -372,23 +463,39 @@ void dev9_GetNumberOfSwapChains(void) {
  * are not released by the application and do not block a reset. The
  * device-created implicit back buffer and depth stencil are owned by the
  * device and therefore do not count as application-held resources. */
+/* Reset fails only while the program still holds references to default-pool
+ * resources (public D3D9). A resource that is merely still bound after the
+ * program released it does not count: Reset drops all bindings itself. The
+ * reference count of a bound object is the program's own count here, since
+ * binding does not add one. */
+static int dev9_app_holds(uint32_t obj, const char *what, uint32_t device_refs) {
+    /* device_refs: references the device itself holds through the binding
+     * (1 for textures, streams and index buffers, 0 for targets). */
+    uint32_t refs = MEM32(obj + 4);
+    int held = refs > device_refs && refs < 0x10000u;
+    if (held) fprintf(stderr, "[d3d9] Reset refused: the program still holds a default-pool %s\n", what);
+    return held;
+}
+
 static int dev9_default_pool_live(const d3d9_device_ctx_t *ctx) {
-    if (ctx->depth_stencil && ctx->depth_stencil != ctx->implicit_ds) return 1;
-    if (ctx->render_target && ctx->render_target != ctx->implicit_rt) return 1;
+    if (ctx->depth_stencil && ctx->depth_stencil != ctx->implicit_ds &&
+        dev9_app_holds(ctx->depth_stencil, "depth stencil surface", 0)) return 1;
+    if (ctx->render_target && ctx->render_target != ctx->implicit_rt &&
+        dev9_app_holds(ctx->render_target, "render target", 0)) return 1;
     for (uint32_t i = 0; i < MAX_SAMPLERS; i++) {
         uint32_t t = ctx->textures[i];
         if (!t) continue;
         d3d9_texture_ctx_t *tc = (d3d9_texture_ctx_t *)OBJ_CTX(t);
-        if (tc && tc->pool == D3DPOOL_DEFAULT) return 1;
+        if (tc && tc->pool == D3DPOOL_DEFAULT && dev9_app_holds(t, "texture", 1)) return 1;
     }
     for (int i = 0; i < MAX_STREAMS; i++) {
         if (!ctx->streams[i].vb) continue;
         d3d9_vb_ctx_t *vc = (d3d9_vb_ctx_t *)OBJ_CTX(ctx->streams[i].vb);
-        if (vc && vc->desc.Pool == D3DPOOL_DEFAULT) return 1;
+        if (vc && vc->desc.Pool == D3DPOOL_DEFAULT && dev9_app_holds(ctx->streams[i].vb, "vertex buffer", 1)) return 1;
     }
     if (ctx->indices) {
         d3d9_ib_ctx_t *ic = (d3d9_ib_ctx_t *)OBJ_CTX(ctx->indices);
-        if (ic && ic->desc.Pool == D3DPOOL_DEFAULT) return 1;
+        if (ic && ic->desc.Pool == D3DPOOL_DEFAULT && dev9_app_holds(ctx->indices, "index buffer", 1)) return 1;
     }
     return 0;
 }
@@ -396,9 +503,9 @@ static int dev9_default_pool_live(const d3d9_device_ctx_t *ctx) {
 void dev9_Reset(void) {
     uint32_t self = A32(0);
     uint32_t pParams = A32(1);
-    if (!pParams) RET(D3DERR_INVALIDCALL, 2);
+    if (!pParams) FAIL_RET(D3DERR_INVALIDCALL, 2);
     d3d9_device_ctx_t *ctx = (d3d9_device_ctx_t *)OBJ_CTX(self);
-    if (!ctx) RET(D3DERR_INVALIDCALL, 2);
+    if (!ctx) FAIL_RET(D3DERR_INVALIDCALL, 2);
 
     /* A failed Reset puts the device into the lost state (D3DERR_DEVICELOST via
      * TestCooperativeLevel) unless it already sits in the not-reset state. While
@@ -406,10 +513,20 @@ void dev9_Reset(void) {
      * D3DERR_INVALIDCALL; managed/systemmem resources may stay allocated. */
     if (dev9_default_pool_live(ctx)) {
         if (ctx->device_state != D3D9_DEVICE_STATE_NOT_RESET) ctx->device_state = D3D9_DEVICE_STATE_LOST;
-        RET(D3DERR_INVALIDCALL, 2);
+        FAIL_RET(D3DERR_INVALIDCALL, 2);
     }
 
-    memcpy(&ctx->pp, hle_ptr(pParams), sizeof(D3DPRESENT_PARAMETERS));
+    const D3DPRESENT_PARAMETERS *newpp = (const D3DPRESENT_PARAMETERS *)hle_ptr(pParams);
+    if (!d3d9_vsync_interval_valid(newpp->PresentationInterval, newpp->Windowed)) {
+        fprintf(stderr, "[d3d9] Reset: PresentationInterval 0x%X invalid\n",
+                newpp->PresentationInterval);
+        FAIL_RET(D3DERR_INVALIDCALL, 2);
+    }
+    memcpy(&ctx->pp, newpp, sizeof(D3DPRESENT_PARAMETERS));
+    if (!ctx->pp.Windowed) hle_d3d9_set_current_mode(ctx->pp.BackBufferWidth, ctx->pp.BackBufferHeight);
+    else hle_d3d9_set_current_mode(0, 0);
+    ctx->vsync_period_ns = d3d9_vsync_period_ns(ctx->pp.PresentationInterval, 60u);
+    ctx->vsync_next_ns = 0u;
 
     /* D3D9 resets the viewport and scissor to the new backbuffer on Reset,
      * and the GPU backend must resize its render/depth targets to match. */
@@ -447,10 +564,71 @@ void dev9_Reset(void) {
         ctx->dynamic_ib_size = 0;
     }
 
+    /* Reset selects a new implicit depth-stencil format exactly like
+     * CreateDevice; the backend texture and pipelines follow that choice. */
+    uint32_t ds_fmt = ctx->pp.EnableAutoDepthStencil
+                      ? (ctx->pp.AutoDepthStencilFormat ? ctx->pp.AutoDepthStencilFormat : D3DFMT_D24S8)
+                      : D3DFMT_D32F_LOCKABLE;
+    if (ctx->pp.EnableAutoDepthStencil &&
+        d3d9_caps_check_format(ctx->pp.BackBufferFormat ? ctx->pp.BackBufferFormat : D3DFMT_A8R8G8B8,
+                               D3DUSAGE_DEPTHSTENCIL, D3DRTYPE_SURFACE, ds_fmt) != D3D_OK) {
+        fprintf(stderr, "[d3d9] Reset: AutoDepthStencilFormat %u unavailable\n", ds_fmt);
+        FAIL_RET(D3DERR_INVALIDCALL, 2);
+    }
+    if (hle_d3d9_gpu && hle_d3d9_gpu->set_depth_format)
+        hle_d3d9_gpu->set_depth_format(ds_fmt);
+    if (ctx->depth_stencil == ctx->implicit_ds && ctx->depth_stencil) {
+        uint32_t rel[1] = { ctx->depth_stencil };
+        hle_call_guest(MEM32(MEM32(ctx->depth_stencil) + 8u), 1, rel);  /* slot 2 = Release */
+        ctx->depth_stencil = 0;
+        ctx->implicit_ds = 0;
+    }
+    if (ctx->pp.EnableAutoDepthStencil)
+        ctx->depth_stencil = ctx->implicit_ds =
+            create_surface_internal(ctx, ctx->viewport.Width, ctx->viewport.Height, ds_fmt,
+                                    D3DUSAGE_DEPTHSTENCIL, D3DPOOL_DEFAULT);
+    {
+        const d3d9_depth_format_t *d = d3d9_depth_format_lookup(ds_fmt);
+        ctx->ds_has_stencil = ctx->pp.EnableAutoDepthStencil && d && d->stencil_bits != 0u;
+    }
+    if (hle_d3d9_gpu && hle_d3d9_gpu->set_depth_surface)
+        hle_d3d9_gpu->set_depth_surface(NULL);   /* back to the implicit surface */
+
     if (hle_d3d9_gpu && hle_d3d9_gpu->init_device) {
         hle_d3d9_gpu->init_device(ctx->viewport.Width, ctx->viewport.Height);
         T("Reset: GPU init_device %ux%u\n", ctx->viewport.Width, ctx->viewport.Height);
     }
+    /* The implicit back buffer takes the new size and format. The surface
+     * object stays the same (programs may keep its pointer across Reset). */
+    if (ctx->implicit_rt) {
+        resize_surface_internal(ctx->implicit_rt, ctx->viewport.Width, ctx->viewport.Height,
+                                ctx->pp.BackBufferFormat ? ctx->pp.BackBufferFormat : D3DFMT_A8R8G8B8);
+        ctx->render_target = ctx->implicit_rt;
+        if (ctx->swapchain) {
+            d3d9_swapchain_ctx_t *sctx = (d3d9_swapchain_ctx_t *)OBJ_CTX(ctx->swapchain);
+            if (sctx) sctx->pp = ctx->pp;
+        }
+    }
+    /* Reset leaves no resource bound. */
+    for (uint32_t i = 0; i < MAX_SAMPLERS; i++) {
+        uint32_t t = ctx->textures[i];
+        ctx->textures[i] = 0;
+        bind_unref(t);
+        if (hle_d3d9_gpu && hle_d3d9_gpu->set_sampler) hle_d3d9_gpu->set_sampler(i, NULL);
+    }
+    if (hle_d3d9_gpu && hle_d3d9_gpu->set_texture) hle_d3d9_gpu->set_texture(NULL);
+    for (uint32_t i = 0; i < MAX_STREAMS; i++) {
+        uint32_t vb = ctx->streams[i].vb;
+        memset(&ctx->streams[i], 0, sizeof ctx->streams[i]);
+        ctx->streams[i].freq = 1u;
+        bind_unref(vb);
+    }
+    { uint32_t ib = ctx->indices; ctx->indices = 0; bind_unref(ib); }
+    ctx->vertex_shader = 0;
+    ctx->pixel_shader = 0;
+    ctx->vertex_decl = 0;
+    ctx->fvf = 0;
+
     /* init_device only resizes the backend-owned backbuffer. The backbuffer
      * surface keeps its own texture, so rebind it or Metal would draw into a
      * different target than GetBackBuffer reports after a Reset. */
@@ -464,7 +642,11 @@ void dev9_Reset(void) {
     RET(D3D_OK, 2);
 }
 
+
+
+void hle_wake_message_loop(void);   /* user32.c */
 void dev9_Present(void) {
+    hle_wake_message_loop();   /* a presented frame wakes the host message loop */
     /* (this, pSrcRect, pDstRect, hDestWindowOverride, pDirtyRegion)
      * Public D3D9: pSrcRect/pDstRect are RECT {left,top,right,bottom}; NULL
      * means the whole backbuffer / the whole client area. */
@@ -473,7 +655,7 @@ void dev9_Present(void) {
     if (ctx && ctx->device_state != D3D9_DEVICE_STATE_OK) {
         /* A lost or not-reset device fails presenting until it is reset back
          * to the operational state (public D3D9: Present -> D3DERR_DEVICELOST). */
-        RET(D3DERR_DEVICELOST, 5);
+        FAIL_RET(D3DERR_DEVICELOST, 5);
     }
     {
         int32_t src[4] = { 0, 0, 0, 0 }, dst[4] = { 0, 0, 0, 0 };
@@ -482,6 +664,14 @@ void dev9_Present(void) {
         uint32_t fullscreen = ctx ? (ctx->pp.Windowed ? 0u : 1u) : 0u;
         hle_d3d9_metal_set_present_params(src, dst, fullscreen);
         (void)hOverride;
+    }
+    if (ctx) {
+        int wait = ctx->pp.PresentationInterval != D3DPRESENT_INTERVAL_IMMEDIATE;
+        if (hle_d3d9_gpu && hle_d3d9_gpu->set_vsync)
+            hle_d3d9_gpu->set_vsync(wait);
+        /* Same schedule with or without a window: headless tests must not
+         * render unboundedly fast either. */
+        d3d9_vsync_wait(&ctx->vsync_next_ns, ctx->vsync_period_ns);
     }
     if (hle_d3d9_gpu && hle_d3d9_gpu->present) {
         hle_d3d9_gpu->present();
@@ -494,13 +684,13 @@ void dev9_GetBackBuffer(void) {
     uint32_t self = A32(0);
     uint32_t iSwap = A32(1);
     uint32_t ppBack = A32(4);
-    if (!ppBack) RET(D3DERR_INVALIDCALL, 5);
+    if (!ppBack) FAIL_RET(D3DERR_INVALIDCALL, 5);
     d3d9_device_ctx_t *ctx = (d3d9_device_ctx_t *)OBJ_CTX(self);
-    if (!ctx) RET(D3DERR_INVALIDCALL, 5);
+    if (!ctx) FAIL_RET(D3DERR_INVALIDCALL, 5);
     uint32_t total = 1 + ctx->num_extra;
     if (iSwap >= total) {
         MEM32(ppBack) = 0;
-        RET(D3DERR_INVALIDCALL, 5);
+        FAIL_RET(D3DERR_INVALIDCALL, 5);
     }
     uint32_t sc = get_swapchain_ptr(ctx, iSwap);
     ensure_swapchain_defaults(ctx, sc);
@@ -519,18 +709,22 @@ void dev9_GetRasterStatus(void) {
     d3d9_device_ctx_t *ctx = (d3d9_device_ctx_t *)OBJ_CTX(self);
     uint32_t total = ctx ? (1 + ctx->num_extra) : 1;
     if (iSwap >= total) {
-        RET(D3DERR_INVALIDCALL, 3);
+        FAIL_RET(D3DERR_INVALIDCALL, 3);
     }
     if (pRaster) {
-        MEM32(pRaster) = 1;     /* InVBlank = TRUE */
-        MEM32(pRaster + 4) = 0; /* ScanLine = 0 */
+        /* The same presentation schedule as Present(): near the next present
+         * we are in the vertical blank, otherwise we are scanning. */
+        uint64_t period = ctx ? ctx->vsync_period_ns : 0u;
+        uint64_t next = ctx ? ctx->vsync_next_ns : 0u;
+        MEM32(pRaster) = d3d9_vsync_in_vblank(next, period);
+        MEM32(pRaster + 4) = period ? (uint32_t)((d3d9_vsync_now_ns() % period) * 480u / period) : 0u;
     }
     RET(D3D_OK, 3);
 }
 
 void dev9_SetDialogBoxMode(void) {
     fprintf(stderr, "[d3d9] IDirect3DDevice9::SetDialogBoxMode: not implemented\n");
-    RET(D3DERR_NOTAVAILABLE, 2);
+    FAIL_RET(D3DERR_NOTAVAILABLE, 2);
 }
 void dev9_SetGammaRamp(void) {
     /* (this, iSwapChain, Flags, pRamp) - public d3d9.h. */
@@ -539,7 +733,7 @@ void dev9_SetGammaRamp(void) {
     uint32_t total = ctx0 ? (1 + ctx0->num_extra) : 1;
     if (!pRamp || swap >= total) {
         fprintf(stderr, "[d3d9] SetGammaRamp: invalid ramp/swap chain (%u, %u)\n", swap, pRamp);
-        RET(D3DERR_INVALIDCALL, 4);
+        FAIL_RET(D3DERR_INVALIDCALL, 4);
     }
     /* D3DSGR_NO_CALIBRATION / D3DSGR_CALIBRATE are the only public flags.
      * No gamma calibrator exists here, so CALIBRATE transfers the supplied
@@ -548,7 +742,7 @@ void dev9_SetGammaRamp(void) {
      * gamma is never touched. */
     if (flags > D3DSGR_CALIBRATE) {
         fprintf(stderr, "[d3d9] SetGammaRamp: unsupported flags 0x%x\n", flags);
-        RET(D3DERR_INVALIDCALL, 4);
+        FAIL_RET(D3DERR_INVALIDCALL, 4);
     }
     d3d9_device_ctx_t *ctx = (d3d9_device_ctx_t *)OBJ_CTX(self);
     uint8_t *ramp_dst = ctx->gamma_ramp;
@@ -574,7 +768,7 @@ void dev9_SetGammaRamp(void) {
         hle_d3d9_gpu->set_gamma_ramp(aligned);
     else {
         fprintf(stderr, "[d3d9] SetGammaRamp: no GPU backend, ramp cannot be applied\n");
-        RET(D3DERR_NOTAVAILABLE, 4);
+        FAIL_RET(D3DERR_NOTAVAILABLE, 4);
     }
     RET(D3D_OK, 4);
 }
@@ -585,7 +779,7 @@ void dev9_GetGammaRamp(void) {
     uint32_t total = ctx ? (1 + ctx->num_extra) : 1;
     if (!pRamp || swap >= total) {
         fprintf(stderr, "[d3d9] GetGammaRamp: invalid ramp/swap chain (%u, %u)\n", swap, pRamp);
-        RET(D3DERR_INVALIDCALL, 3);
+        FAIL_RET(D3DERR_INVALIDCALL, 3);
     }
     if (swap == 0) {
         memcpy(hle_ptr(pRamp), ctx->gamma_ramp, sizeof ctx->gamma_ramp);
@@ -616,23 +810,23 @@ void dev9_UpdateSurface(void) {
     (void)self;
     if (!pSrc || !pDst) {
         fprintf(stderr, "[d3d9] IDirect3DDevice9::UpdateSurface: NULL source (%u) or dest (%u)\n", pSrc, pDst);
-        RET(D3DERR_INVALIDCALL, 5);
+        FAIL_RET(D3DERR_INVALIDCALL, 5);
     }
     d3d9_surface_ctx_t *sc = (d3d9_surface_ctx_t *)OBJ_CTX(pSrc);
     d3d9_surface_ctx_t *dc = (d3d9_surface_ctx_t *)OBJ_CTX(pDst);
     if (!sc || !dc) {
         fprintf(stderr, "[d3d9] IDirect3DDevice9::UpdateSurface: invalid surface context\n");
-        RET(D3DERR_INVALIDCALL, 5);
+        FAIL_RET(D3DERR_INVALIDCALL, 5);
     }
     if (sc->desc.Pool != D3DPOOL_SYSTEMMEM || dc->desc.Pool != D3DPOOL_DEFAULT) {
         fprintf(stderr, "[d3d9] IDirect3DDevice9::UpdateSurface: invalid pool (src %u must be SYSTEMMEM 2, dst %u must be DEFAULT 0)\n",
                 sc->desc.Pool, dc->desc.Pool);
-        RET(D3DERR_INVALIDCALL, 5);
+        FAIL_RET(D3DERR_INVALIDCALL, 5);
     }
     if (sc->desc.Format != dc->desc.Format) {
         fprintf(stderr, "[d3d9] IDirect3DDevice9::UpdateSurface: format mismatch (%u != %u)\n",
                 sc->desc.Format, dc->desc.Format);
-        RET(D3DERR_INVALIDCALL, 5);
+        FAIL_RET(D3DERR_INVALIDCALL, 5);
     }
 
     int32_t sx1 = 0, sy1 = 0, sx2 = sc->desc.Width, sy2 = sc->desc.Height;
@@ -652,7 +846,7 @@ void dev9_UpdateSurface(void) {
         (dx + (sx2 - sx1)) > (int32_t)dc->desc.Width ||
         (dy + (sy2 - sy1)) > (int32_t)dc->desc.Height) {
         fprintf(stderr, "[d3d9] IDirect3DDevice9::UpdateSurface: rect/point out of bounds\n");
-        RET(D3DERR_INVALIDCALL, 5);
+        FAIL_RET(D3DERR_INVALIDCALL, 5);
     }
 
     uint32_t copy_w = sx2 - sx1;
@@ -683,12 +877,12 @@ void dev9_UpdateSurface(void) {
                 void *bgra = hle_alloc(w * 4u * h);
                 if (!bgra) {
                     fprintf(stderr, "[d3d9] IDirect3DDevice9::UpdateSurface: out of memory allocating conversion buffer\n");
-                    RET(D3DERR_OUTOFVIDEOMEMORY, 5);
+                    FAIL_RET(D3DERR_OUTOFVIDEOMEMORY, 5);
                 }
                 if (d3d9_format_to_bgra8(dc->desc.Format, dc->pixels, dc->pitch, w, h, bgra, w * 4u) != 0) {
                     fprintf(stderr, "[d3d9] IDirect3DDevice9::UpdateSurface: format %u cannot be converted to BGRA8 for GPU upload\n", dc->desc.Format);
                     hle_free(bgra);
-                    RET(D3DERR_INVALIDCALL, 5);
+                    FAIL_RET(D3DERR_INVALIDCALL, 5);
                 }
                 hle_d3d9_gpu->upload_texture(pt->gpu_tex, 0, dc->level, bgra, w * 4u);
                 hle_free(bgra);
@@ -699,12 +893,12 @@ void dev9_UpdateSurface(void) {
             void *bgra = hle_alloc(w * 4u * h);
             if (!bgra) {
                 fprintf(stderr, "[d3d9] IDirect3DDevice9::UpdateSurface: out of memory allocating conversion buffer\n");
-                RET(D3DERR_OUTOFVIDEOMEMORY, 5);
+                FAIL_RET(D3DERR_OUTOFVIDEOMEMORY, 5);
             }
             if (d3d9_format_to_bgra8(dc->desc.Format, dc->pixels, dc->pitch, w, h, bgra, w * 4u) != 0) {
                 fprintf(stderr, "[d3d9] IDirect3DDevice9::UpdateSurface: format %u cannot be converted to BGRA8 for GPU upload\n", dc->desc.Format);
                 hle_free(bgra);
-                RET(D3DERR_INVALIDCALL, 5);
+                FAIL_RET(D3DERR_INVALIDCALL, 5);
             }
             hle_d3d9_gpu->upload_texture(dc->gpu_rt, 0, 0, bgra, w * 4u);
             hle_free(bgra);
@@ -765,17 +959,17 @@ void dev9_UpdateTexture(void) {
     uint32_t pSrc = A32(1);
     uint32_t pDst = A32(2);
     (void)self;
-    if (!pSrc || !pDst) RET(D3DERR_INVALIDCALL, 3);
+    if (!pSrc || !pDst) FAIL_RET(D3DERR_INVALIDCALL, 3);
     enum d3d9_update_kind kind = update_kind(pSrc);
     if (kind == UPD_NONE || kind != update_kind(pDst)) {
         fprintf(stderr, "[d3d9] IDirect3DDevice9::UpdateTexture: source/dest type mismatch or unknown object\n");
-        RET(D3DERR_INVALIDCALL, 3);
+        FAIL_RET(D3DERR_INVALIDCALL, 3);
     }
 
     if (kind == UPD_2D) {
         d3d9_texture_ctx_t *src_ctx = (d3d9_texture_ctx_t *)OBJ_CTX(pSrc);
         d3d9_texture_ctx_t *dst_ctx = (d3d9_texture_ctx_t *)OBJ_CTX(pDst);
-        if (!src_ctx || !dst_ctx || src_ctx->format != dst_ctx->format) RET(D3DERR_INVALIDCALL, 3);
+        if (!src_ctx || !dst_ctx || src_ctx->format != dst_ctx->format) FAIL_RET(D3DERR_INVALIDCALL, 3);
         uint32_t copy_levels = src_ctx->levels < dst_ctx->levels ? src_ctx->levels : dst_ctx->levels;
         for (uint32_t i = 0; i < copy_levels; i++) {
             uint32_t a = src_ctx->surfaces ? src_ctx->surfaces[i] : 0;
@@ -794,7 +988,7 @@ void dev9_UpdateTexture(void) {
         d3d9_cubetexture_ctx_t *src_ctx = (d3d9_cubetexture_ctx_t *)OBJ_CTX(pSrc);
         d3d9_cubetexture_ctx_t *dst_ctx = (d3d9_cubetexture_ctx_t *)OBJ_CTX(pDst);
         if (!src_ctx || !dst_ctx || src_ctx->format != dst_ctx->format ||
-            src_ctx->edge_length != dst_ctx->edge_length) RET(D3DERR_INVALIDCALL, 3);
+            src_ctx->edge_length != dst_ctx->edge_length) FAIL_RET(D3DERR_INVALIDCALL, 3);
         uint32_t copy_levels = src_ctx->levels < dst_ctx->levels ? src_ctx->levels : dst_ctx->levels;
         for (int f = 0; f < 6; f++) {
             for (uint32_t i = 0; i < copy_levels; i++) {
@@ -816,7 +1010,7 @@ void dev9_UpdateTexture(void) {
         d3d9_volumetexture_ctx_t *dst_ctx = (d3d9_volumetexture_ctx_t *)OBJ_CTX(pDst);
         if (!src_ctx || !dst_ctx || src_ctx->format != dst_ctx->format ||
             src_ctx->width != dst_ctx->width || src_ctx->height != dst_ctx->height ||
-            src_ctx->depth != dst_ctx->depth) RET(D3DERR_INVALIDCALL, 3);
+            src_ctx->depth != dst_ctx->depth) FAIL_RET(D3DERR_INVALIDCALL, 3);
         uint32_t copy_levels = src_ctx->levels < dst_ctx->levels ? src_ctx->levels : dst_ctx->levels;
         for (uint32_t i = 0; i < copy_levels; i++) {
             uint32_t a = src_ctx->volumes ? src_ctx->volumes[i] : 0;
@@ -850,17 +1044,17 @@ void dev9_GetRenderTargetData(void) {
     uint32_t pDest = A32(2);
     (void)self;
     if (!pRT || !pDest) {
-        RET(D3DERR_INVALIDCALL, 3);
+        FAIL_RET(D3DERR_INVALIDCALL, 3);
     }
     d3d9_surface_ctx_t *rt_ctx = (d3d9_surface_ctx_t *)OBJ_CTX(pRT);
     d3d9_surface_ctx_t *dst_ctx = (d3d9_surface_ctx_t *)OBJ_CTX(pDest);
     if (!rt_ctx || !dst_ctx) {
-        RET(D3DERR_INVALIDCALL, 3);
+        FAIL_RET(D3DERR_INVALIDCALL, 3);
     }
     if (rt_ctx->desc.Width != dst_ctx->desc.Width ||
         rt_ctx->desc.Height != dst_ctx->desc.Height ||
         rt_ctx->desc.Format != dst_ctx->desc.Format) {
-        RET(D3DERR_INVALIDCALL, 3);
+        FAIL_RET(D3DERR_INVALIDCALL, 3);
     }
 
     uint32_t w = rt_ctx->desc.Width;
@@ -886,22 +1080,22 @@ void dev9_GetFrontBufferData(void) {
     uint32_t pDest = A32(2);
     if (!pDest) {
         fprintf(stderr, "[d3d9] IDirect3DDevice9::GetFrontBufferData: pDestSurface is NULL\n");
-        RET(D3DERR_INVALIDCALL, 3);
+        FAIL_RET(D3DERR_INVALIDCALL, 3);
     }
     d3d9_device_ctx_t *ctx = (d3d9_device_ctx_t *)OBJ_CTX(self);
     uint32_t total = ctx ? (1 + ctx->num_extra) : 1;
     if (iSwapChain >= total) {
         fprintf(stderr, "[d3d9] IDirect3DDevice9::GetFrontBufferData: swapchain index %u >= %u\n", iSwapChain, total);
-        RET(D3DERR_INVALIDCALL, 3);
+        FAIL_RET(D3DERR_INVALIDCALL, 3);
     }
     d3d9_surface_ctx_t *dst_ctx = (d3d9_surface_ctx_t *)OBJ_CTX(pDest);
     if (!ctx || !dst_ctx) {
         fprintf(stderr, "[d3d9] IDirect3DDevice9::GetFrontBufferData: invalid context\n");
-        RET(D3DERR_INVALIDCALL, 3);
+        FAIL_RET(D3DERR_INVALIDCALL, 3);
     }
     if (dst_ctx->desc.Pool != D3DPOOL_SYSTEMMEM) {
         fprintf(stderr, "[d3d9] IDirect3DDevice9::GetFrontBufferData: dest pool %u is not SYSTEMMEM\n", dst_ctx->desc.Pool);
-        RET(D3DERR_INVALIDCALL, 3);
+        FAIL_RET(D3DERR_INVALIDCALL, 3);
     }
 
     uint32_t w = dst_ctx->desc.Width;
@@ -926,6 +1120,22 @@ void dev9_GetFrontBufferData(void) {
     RET(D3D_OK, 3);
 }
 
+/* Centred D3D9 sampling rule: the source coordinate for destination pixel x
+ * is (x + 0.5) * src / dst - 0.5. Return it in 1/256 units, clamped to the
+ * source rectangle (D3D9 clamps texel fetches at the edges). */
+static int32_t stretch_sample_pos(uint32_t x, uint32_t src, uint32_t dst) {
+    int32_t u = (int32_t)(((uint64_t)(2u * x + 1u) * src * 128u) / dst) - 128;
+    int32_t hi = (int32_t)(src - 1u) * 256;
+    if (u < 0) u = 0;
+    if (u > hi) u = hi;
+    return u;
+}
+
+/* Linear blend of two 8-bit channels; wb is the weight of b (0..256). */
+static uint8_t stretch_lerp8(uint8_t a, uint8_t b, uint32_t wb) {
+    return (uint8_t)((a * (256u - wb) + b * wb + 128u) / 256u);
+}
+
 void dev9_StretchRect(void) {
     /* (this, pSourceSurface, pSourceRect, pDestSurface, pDestRect, Filter) */
     uint32_t self = A32(0);
@@ -935,17 +1145,20 @@ void dev9_StretchRect(void) {
     uint32_t pDstRect = A32(4);
     uint32_t filter = A32(5);
     (void)self;
-    (void)filter;
+    if (filter != D3DTEXF_NONE && filter != D3DTEXF_POINT && filter != D3DTEXF_LINEAR) {
+        fprintf(stderr, "[d3d9] StretchRect: unsupported filter %u (only NONE/POINT/LINEAR)\n", filter);
+        FAIL_RET(D3DERR_INVALIDCALL, 6);
+    }
     if (!pSrc || !pDst) {
-        RET(D3DERR_INVALIDCALL, 6);
+        FAIL_RET(D3DERR_INVALIDCALL, 6);
     }
     d3d9_surface_ctx_t *sc = (d3d9_surface_ctx_t *)OBJ_CTX(pSrc);
     d3d9_surface_ctx_t *dc = (d3d9_surface_ctx_t *)OBJ_CTX(pDst);
     if (!sc || !dc) {
-        RET(D3DERR_INVALIDCALL, 6);
+        FAIL_RET(D3DERR_INVALIDCALL, 6);
     }
     if (sc->desc.Format != dc->desc.Format) {
-        RET(D3DERR_INVALIDCALL, 6);
+        FAIL_RET(D3DERR_INVALIDCALL, 6);
     }
 
     /* Source rect */
@@ -965,7 +1178,7 @@ void dev9_StretchRect(void) {
         sx2 <= sx1 || sy2 <= sy1 ||
         dx1 < 0 || dy1 < 0 || dx2 > (int32_t)dc->desc.Width || dy2 > (int32_t)dc->desc.Height ||
         dx2 <= dx1 || dy2 <= dy1) {
-        RET(D3DERR_INVALIDCALL, 6);
+        FAIL_RET(D3DERR_INVALIDCALL, 6);
     }
 
     uint32_t sw = sx2 - sx1;
@@ -989,8 +1202,42 @@ void dev9_StretchRect(void) {
                 uint8_t *dst_row = dc->pixels + (dy1 + y) * dc->pitch + dx1 * bpp;
                 memcpy(dst_row, src_row, row_bytes);
             }
+        } else if (filter == D3DTEXF_LINEAR) {
+            /* Bilinear stretch. A8R8G8B8/X8R8G8B8 store four independent
+             * 8-bit channels, so interpolating the bytes is interpolating the
+             * colour components. Other formats cannot be blended bytewise. */
+            if (bpp != 4 || (sc->desc.Format != D3DFMT_A8R8G8B8 &&
+                             sc->desc.Format != D3DFMT_X8R8G8B8)) {
+                fprintf(stderr, "[d3d9] StretchRect: D3DTEXF_LINEAR unsupported for format %u\n",
+                        sc->desc.Format);
+                FAIL_RET(D3DERR_NOTAVAILABLE, 6);
+            }
+            for (uint32_t y = 0; y < dh; y++) {
+                int32_t v = stretch_sample_pos(y, sh, dh);
+                uint32_t j0 = (uint32_t)v >> 8, j1 = j0 + 1u;
+                uint32_t ty = (uint32_t)v & 255u;
+                if (j1 >= sh) j1 = j0;
+                if (v == (int32_t)(sh - 1u) * 256) ty = 0;
+                uint8_t *dst_row = dc->pixels + (dy1 + y) * dc->pitch + dx1 * bpp;
+                for (uint32_t x = 0; x < dw; x++) {
+                    int32_t u = stretch_sample_pos(x, sw, dw);
+                    uint32_t i0 = (uint32_t)u >> 8, i1 = i0 + 1u;
+                    uint32_t tx = (uint32_t)u & 255u;
+                    if (i1 >= sw) i1 = i0;
+                    if (u == (int32_t)(sw - 1u) * 256) tx = 0;
+                    const uint8_t *p00 = sc->pixels + (sy1 + j0) * sc->pitch + (sx1 + i0) * bpp;
+                    const uint8_t *p01 = sc->pixels + (sy1 + j0) * sc->pitch + (sx1 + i1) * bpp;
+                    const uint8_t *p10 = sc->pixels + (sy1 + j1) * sc->pitch + (sx1 + i0) * bpp;
+                    const uint8_t *p11 = sc->pixels + (sy1 + j1) * sc->pitch + (sx1 + i1) * bpp;
+                    for (uint32_t c = 0; c < 4; c++) {
+                        dst_row[x * bpp + c] = stretch_lerp8(
+                            stretch_lerp8(p00[c], p01[c], tx),
+                            stretch_lerp8(p10[c], p11[c], tx), ty);
+                    }
+                }
+            }
         } else {
-            /* Nearest neighbor stretch */
+            /* D3DTEXF_NONE / D3DTEXF_POINT: nearest neighbour */
             for (uint32_t y = 0; y < dh; y++) {
                 uint32_t sy = sy1 + (y * sh) / dh;
                 uint8_t *src_row = sc->pixels + sy * sc->pitch;
@@ -1031,16 +1278,16 @@ void dev9_ColorFill(void) {
     (void)self;
     if (!pSurf) {
         fprintf(stderr, "[d3d9] IDirect3DDevice9::ColorFill: pSurface is NULL\n");
-        RET(D3DERR_INVALIDCALL, 4);
+        FAIL_RET(D3DERR_INVALIDCALL, 4);
     }
     d3d9_surface_ctx_t *sc = (d3d9_surface_ctx_t *)OBJ_CTX(pSurf);
     if (!sc) {
         fprintf(stderr, "[d3d9] IDirect3DDevice9::ColorFill: invalid surface context\n");
-        RET(D3DERR_INVALIDCALL, 4);
+        FAIL_RET(D3DERR_INVALIDCALL, 4);
     }
     if (sc->desc.Pool != D3DPOOL_DEFAULT) {
         fprintf(stderr, "[d3d9] IDirect3DDevice9::ColorFill: surface pool %u is not D3DPOOL_DEFAULT\n", sc->desc.Pool);
-        RET(D3DERR_INVALIDCALL, 4);
+        FAIL_RET(D3DERR_INVALIDCALL, 4);
     }
 
     int32_t x1 = 0, y1 = 0, x2 = sc->desc.Width, y2 = sc->desc.Height;
@@ -1051,7 +1298,7 @@ void dev9_ColorFill(void) {
     if (x1 < 0 || y1 < 0 || x2 > (int32_t)sc->desc.Width || y2 > (int32_t)sc->desc.Height ||
         x2 <= x1 || y2 <= y1) {
         fprintf(stderr, "[d3d9] IDirect3DDevice9::ColorFill: rect out of bounds\n");
-        RET(D3DERR_INVALIDCALL, 4);
+        FAIL_RET(D3DERR_INVALIDCALL, 4);
     }
 
     uint32_t fill_w = x2 - x1;
@@ -1098,12 +1345,12 @@ void dev9_ColorFill(void) {
                 void *bgra = hle_alloc(w * 4u * h);
                 if (!bgra) {
                     fprintf(stderr, "[d3d9] IDirect3DDevice9::ColorFill: out of memory allocating conversion buffer\n");
-                    RET(D3DERR_OUTOFVIDEOMEMORY, 4);
+                    FAIL_RET(D3DERR_OUTOFVIDEOMEMORY, 4);
                 }
                 if (d3d9_format_to_bgra8(sc->desc.Format, sc->pixels, sc->pitch, w, h, bgra, w * 4u) != 0) {
                     fprintf(stderr, "[d3d9] IDirect3DDevice9::ColorFill: format %u cannot be converted to BGRA8 for GPU upload\n", sc->desc.Format);
                     hle_free(bgra);
-                    RET(D3DERR_INVALIDCALL, 4);
+                    FAIL_RET(D3DERR_INVALIDCALL, 4);
                 }
                 hle_d3d9_gpu->upload_texture(pt->gpu_tex, 0, sc->level, bgra, w * 4u);
                 hle_free(bgra);
@@ -1114,12 +1361,12 @@ void dev9_ColorFill(void) {
             void *bgra = hle_alloc(w * 4u * h);
             if (!bgra) {
                 fprintf(stderr, "[d3d9] IDirect3DDevice9::ColorFill: out of memory allocating conversion buffer\n");
-                RET(D3DERR_OUTOFVIDEOMEMORY, 4);
+                FAIL_RET(D3DERR_OUTOFVIDEOMEMORY, 4);
             }
             if (d3d9_format_to_bgra8(sc->desc.Format, sc->pixels, sc->pitch, w, h, bgra, w * 4u) != 0) {
                 fprintf(stderr, "[d3d9] IDirect3DDevice9::ColorFill: format %u cannot be converted to BGRA8 for GPU upload\n", sc->desc.Format);
                 hle_free(bgra);
-                RET(D3DERR_INVALIDCALL, 4);
+                FAIL_RET(D3DERR_INVALIDCALL, 4);
             }
             hle_d3d9_gpu->upload_texture(sc->gpu_rt, 0, 0, bgra, w * 4u);
             hle_free(bgra);
@@ -1136,11 +1383,11 @@ void dev9_SetRenderTarget(void) {
     uint32_t pSurface = A32(2);
     if (index >= 1) {
         fprintf(stderr, "[d3d9] IDirect3DDevice9::SetRenderTarget: index %u >= NumSimultaneousRTs (1)\n", index);
-        RET(D3DERR_INVALIDCALL, 3);
+        FAIL_RET(D3DERR_INVALIDCALL, 3);
     }
     if (!pSurface) {
         fprintf(stderr, "[d3d9] IDirect3DDevice9::SetRenderTarget: pSurface is NULL for index 0\n");
-        RET(D3DERR_INVALIDCALL, 3);
+        FAIL_RET(D3DERR_INVALIDCALL, 3);
     }
     d3d9_surface_ctx_t *sc = (d3d9_surface_ctx_t *)OBJ_CTX(pSurface);
     /* Public SetRenderTarget docs: a non-NULL but invalid render target is
@@ -1151,10 +1398,21 @@ void dev9_SetRenderTarget(void) {
     if (!sc || !(sc->desc.Usage & D3DUSAGE_RENDERTARGET) ||
         !sc->desc.Width || !sc->desc.Height) {
         fprintf(stderr, "[d3d9] IDirect3DDevice9::SetRenderTarget: invalid surface 0x%x\n", pSurface);
-        RET(D3DERR_INVALIDCALL, 3);
+        FAIL_RET(D3DERR_INVALIDCALL, 3);
     }
     d3d9_device_ctx_t *ctx = (d3d9_device_ctx_t *)OBJ_CTX(self);
     ctx->render_target = pSurface;
+    /* Public SetRenderTarget docs: the viewport becomes the whole new target
+     * (and the scissor rect with it). Keeping the old one drew the smaller
+     * post-processing passes into a corner of their targets. */
+    ctx->viewport.X = ctx->viewport.Y = 0;
+    ctx->viewport.Width = sc->desc.Width;
+    ctx->viewport.Height = sc->desc.Height;
+    ctx->viewport.MinZ = 0.0f;
+    ctx->viewport.MaxZ = 1.0f;
+    ctx->scissor_rect.x1 = ctx->scissor_rect.y1 = 0;
+    ctx->scissor_rect.x2 = (int32_t)sc->desc.Width;
+    ctx->scissor_rect.y2 = (int32_t)sc->desc.Height;
     if (hle_d3d9_gpu && hle_d3d9_gpu->set_render_target) {
         if (sc->msaa_samples) hle_d3d9_metal_set_msaa_render_target(sc->gpu_rt);
         else { hle_d3d9_metal_set_msaa_render_target(NULL); hle_d3d9_gpu->set_render_target(sc->gpu_rt); }
@@ -1168,11 +1426,11 @@ void dev9_GetRenderTarget(void) {
     uint32_t ppSurface = A32(2);
     if (!ppSurface) {
         fprintf(stderr, "[d3d9] IDirect3DDevice9::GetRenderTarget: ppRenderTarget is NULL\n");
-        RET(D3DERR_INVALIDCALL, 3);
+        FAIL_RET(D3DERR_INVALIDCALL, 3);
     }
     if (index >= 1) {
         fprintf(stderr, "[d3d9] IDirect3DDevice9::GetRenderTarget: index %u >= NumSimultaneousRTs (1)\n", index);
-        RET(D3DERR_INVALIDCALL, 3);
+        FAIL_RET(D3DERR_INVALIDCALL, 3);
     }
     d3d9_device_ctx_t *ctx = (d3d9_device_ctx_t *)OBJ_CTX(self);
     MEM32(ppSurface) = ctx->render_target;
@@ -1185,18 +1443,25 @@ void dev9_SetDepthStencilSurface(void) {
     uint32_t pSurface = A32(1);
     d3d9_device_ctx_t *ctx = (d3d9_device_ctx_t *)OBJ_CTX(self);
     ctx->depth_stencil = pSurface;
+    if (hle_d3d9_gpu && hle_d3d9_gpu->set_depth_surface) {
+        d3d9_surface_ctx_t *sc = pSurface ? (d3d9_surface_ctx_t *)OBJ_CTX(pSurface) : NULL;
+        hle_d3d9_gpu->set_depth_surface(sc ? sc->gpu_ds : NULL);
+    }
+    const d3d9_depth_format_t *d = pSurface ? d3d9_depth_format_lookup(
+        ((d3d9_surface_ctx_t *)OBJ_CTX(pSurface))->desc.Format) : NULL;
+    ctx->ds_has_stencil = d != NULL && d->stencil_bits != 0u;
     RET(D3D_OK, 2);
 }
 
 void dev9_GetDepthStencilSurface(void) {
     uint32_t self = A32(0);
     uint32_t ppSurface = A32(1);
-    if (!ppSurface) RET(D3DERR_INVALIDCALL, 2);
+    if (!ppSurface) FAIL_RET(D3DERR_INVALIDCALL, 2);
     d3d9_device_ctx_t *ctx = (d3d9_device_ctx_t *)OBJ_CTX(self);
     MEM32(ppSurface) = ctx->depth_stencil;
     /* Public docs: D3DERR_NOTFOUND when the device has no depth-stencil
      * surface; a D3D_OK with NULL would be a false success. */
-    if (!ctx->depth_stencil) RET(D3DERR_NOTFOUND, 2);
+    if (!ctx->depth_stencil) FAIL_RET(D3DERR_NOTFOUND, 2);
     MEM32(ctx->depth_stencil + 4)++;
     RET(D3D_OK, 2);
 }
@@ -1240,7 +1505,7 @@ void dev9_SetTransform(void) {
     uint32_t self = A32(0);
     uint32_t state = A32(1);
     uint32_t pMatrix = A32(2);
-    if (!pMatrix) RET(D3DERR_INVALIDCALL, 3);
+    if (!pMatrix) FAIL_RET(D3DERR_INVALIDCALL, 3);
     d3d9_device_ctx_t *ctx = (d3d9_device_ctx_t *)OBJ_CTX(self);
     if (state < 512) {
         memcpy(&ctx->transforms[state], hle_ptr(pMatrix), sizeof(D3DMATRIX));
@@ -1253,7 +1518,7 @@ void dev9_GetTransform(void) {
     uint32_t self = A32(0);
     uint32_t state = A32(1);
     uint32_t pMatrix = A32(2);
-    if (!pMatrix) RET(D3DERR_INVALIDCALL, 3);
+    if (!pMatrix) FAIL_RET(D3DERR_INVALIDCALL, 3);
     d3d9_device_ctx_t *ctx = (d3d9_device_ctx_t *)OBJ_CTX(self);
     if (state < 512) {
         /* Fresh devices zero-fill ctx; D3D9 defaults transforms to identity.
@@ -1276,7 +1541,7 @@ void dev9_GetTransform(void) {
 void dev9_MultiplyTransform(void) {
     uint32_t self = A32(0), state = A32(1), pMatrix = A32(2);
     d3d9_device_ctx_t *ctx = (d3d9_device_ctx_t *)OBJ_CTX(self);
-    if (!pMatrix || state >= 512) RET(D3DERR_INVALIDCALL, 3);
+    if (!pMatrix || state >= 512) FAIL_RET(D3DERR_INVALIDCALL, 3);
     float *cur = (float *)&ctx->transforms[state];
     int all_zero = 1;
     for (int k = 0; k < 16; k++) if (cur[k] != 0.0f) { all_zero = 0; break; }
@@ -1314,11 +1579,11 @@ static void d3d9_render_target_size(d3d9_device_ctx_t *ctx, uint32_t *w, uint32_
 void dev9_SetViewport(void) {
     uint32_t self = A32(0);
     uint32_t pVp = A32(1);
-    if (!pVp) RET(D3DERR_INVALIDCALL, 2);
+    if (!pVp) FAIL_RET(D3DERR_INVALIDCALL, 2);
     D3DVIEWPORT9 *vp = (D3DVIEWPORT9 *)hle_ptr(pVp);
     if (vp->Width == 0 || vp->Height == 0 || vp->MinZ < 0.0f || vp->MinZ > 1.0f || vp->MaxZ < 0.0f || vp->MaxZ > 1.0f || vp->MinZ > vp->MaxZ) {
         fprintf(stderr, "[d3d9] SetViewport: invalid params (W=%u H=%u MinZ=%f MaxZ=%f)\n", vp->Width, vp->Height, vp->MinZ, vp->MaxZ);
-        RET(D3DERR_INVALIDCALL, 2);
+        FAIL_RET(D3DERR_INVALIDCALL, 2);
     }
     d3d9_device_ctx_t *ctx = (d3d9_device_ctx_t *)OBJ_CTX(self);
     uint32_t tw, th;
@@ -1328,7 +1593,7 @@ void dev9_SetViewport(void) {
         vp->Y > th || vp->Height > th - vp->Y) {
         fprintf(stderr, "[d3d9] SetViewport: region X=%u Y=%u W=%u H=%u outside render target %ux%u\n",
                 vp->X, vp->Y, vp->Width, vp->Height, tw, th);
-        RET(D3DERR_INVALIDCALL, 2);
+        FAIL_RET(D3DERR_INVALIDCALL, 2);
     }
     memcpy(&ctx->viewport, vp, sizeof(D3DVIEWPORT9));
     sb9_mark(ctx, SBK_VIEWPORT, 0, 1);
@@ -1338,7 +1603,7 @@ void dev9_SetViewport(void) {
 void dev9_GetViewport(void) {
     uint32_t self = A32(0);
     uint32_t pVp = A32(1);
-    if (!pVp) RET(D3DERR_INVALIDCALL, 2);
+    if (!pVp) FAIL_RET(D3DERR_INVALIDCALL, 2);
     d3d9_device_ctx_t *ctx = (d3d9_device_ctx_t *)OBJ_CTX(self);
     memcpy(hle_ptr(pVp), &ctx->viewport, sizeof(D3DVIEWPORT9));
     RET(D3D_OK, 2);
@@ -1346,7 +1611,7 @@ void dev9_GetViewport(void) {
 
 void dev9_SetMaterial(void) {
     uint32_t self = A32(0), pMat = A32(1);
-    if (!pMat) RET(D3DERR_INVALIDCALL, 2);
+    if (!pMat) FAIL_RET(D3DERR_INVALIDCALL, 2);
     d3d9_device_ctx_t *ctx = (d3d9_device_ctx_t *)OBJ_CTX(self);
     memcpy(ctx->material, hle_ptr(pMat), sizeof ctx->material);
     sb9_mark(ctx, SBK_MATERIAL, 0, 1);
@@ -1354,14 +1619,14 @@ void dev9_SetMaterial(void) {
 }
 void dev9_GetMaterial(void) {
     uint32_t self = A32(0), pMat = A32(1);
-    if (!pMat) RET(D3DERR_INVALIDCALL, 2);
+    if (!pMat) FAIL_RET(D3DERR_INVALIDCALL, 2);
     d3d9_device_ctx_t *ctx = (d3d9_device_ctx_t *)OBJ_CTX(self);
     memcpy(hle_ptr(pMat), ctx->material, sizeof ctx->material);
     RET(D3D_OK, 2);
 }
 void dev9_SetLight(void) {
     uint32_t self = A32(0), idx = A32(1), pLight = A32(2);
-    if (!pLight || idx >= D3D9_MAX_LIGHTS) RET(D3DERR_INVALIDCALL, 3);
+    if (!pLight || idx >= D3D9_MAX_LIGHTS) FAIL_RET(D3DERR_INVALIDCALL, 3);
     d3d9_device_ctx_t *ctx = (d3d9_device_ctx_t *)OBJ_CTX(self);
     memcpy(ctx->lights[idx], hle_ptr(pLight), D3D9_LIGHT_BYTES);
     ctx->light_defined[idx] = 1;
@@ -1370,15 +1635,15 @@ void dev9_SetLight(void) {
 }
 void dev9_GetLight(void) {
     uint32_t self = A32(0), idx = A32(1), pLight = A32(2);
-    if (!pLight || idx >= D3D9_MAX_LIGHTS) RET(D3DERR_INVALIDCALL, 3);
+    if (!pLight || idx >= D3D9_MAX_LIGHTS) FAIL_RET(D3DERR_INVALIDCALL, 3);
     d3d9_device_ctx_t *ctx = (d3d9_device_ctx_t *)OBJ_CTX(self);
-    if (!ctx->light_defined[idx]) RET(D3DERR_INVALIDCALL, 3);
+    if (!ctx->light_defined[idx]) FAIL_RET(D3DERR_INVALIDCALL, 3);
     memcpy(hle_ptr(pLight), ctx->lights[idx], D3D9_LIGHT_BYTES);
     RET(D3D_OK, 3);
 }
 void dev9_LightEnable(void) {
     uint32_t self = A32(0), idx = A32(1);
-    if (idx >= D3D9_MAX_LIGHTS) RET(D3DERR_INVALIDCALL, 3);
+    if (idx >= D3D9_MAX_LIGHTS) FAIL_RET(D3DERR_INVALIDCALL, 3);
     d3d9_device_ctx_t *ctx = (d3d9_device_ctx_t *)OBJ_CTX(self);
     ctx->light_enable[idx] = A32(2) ? 1u : 0u;
     sb9_mark(ctx, SBK_LIGHT_EN, idx, 1);
@@ -1386,13 +1651,13 @@ void dev9_LightEnable(void) {
 }
 void dev9_GetLightEnable(void) {
     uint32_t self = A32(0), idx = A32(1), pEnable = A32(2);
-    if (idx >= D3D9_MAX_LIGHTS) RET(D3DERR_INVALIDCALL, 3);
+    if (idx >= D3D9_MAX_LIGHTS) FAIL_RET(D3DERR_INVALIDCALL, 3);
     if (pEnable) MEM32(pEnable) = ((d3d9_device_ctx_t *)OBJ_CTX(self))->light_enable[idx];
     RET(D3D_OK, 3);
 }
 void dev9_SetClipPlane(void) {
     uint32_t self = A32(0), idx = A32(1), pPlane = A32(2);
-    if (!pPlane || idx >= D3D9_MAX_CLIP_PLANES) RET(D3DERR_INVALIDCALL, 3);
+    if (!pPlane || idx >= D3D9_MAX_CLIP_PLANES) FAIL_RET(D3DERR_INVALIDCALL, 3);
     d3d9_device_ctx_t *ctx = (d3d9_device_ctx_t *)OBJ_CTX(self);
     memcpy(ctx->clip_planes[idx], hle_ptr(pPlane), 4 * sizeof(float));
     sb9_mark(ctx, SBK_CLIP, idx, 1);
@@ -1400,7 +1665,7 @@ void dev9_SetClipPlane(void) {
 }
 void dev9_GetClipPlane(void) {
     uint32_t self = A32(0), idx = A32(1), pPlane = A32(2);
-    if (!pPlane || idx >= D3D9_MAX_CLIP_PLANES) RET(D3DERR_INVALIDCALL, 3);
+    if (!pPlane || idx >= D3D9_MAX_CLIP_PLANES) FAIL_RET(D3DERR_INVALIDCALL, 3);
     d3d9_device_ctx_t *ctx = (d3d9_device_ctx_t *)OBJ_CTX(self);
     memcpy(hle_ptr(pPlane), ctx->clip_planes[idx], 4 * sizeof(float));
     RET(D3D_OK, 3);
@@ -1463,8 +1728,10 @@ static int dev9_rs_valid(uint32_t state, uint32_t value) {
  * combinations; drawing fails with D3DERR_NOTAVAILABLE and a log instead of
  * a false OK. Alpha test is supported by the HLE's fixed-function pipeline. */
 static int dev9_draw_blocked(const d3d9_device_ctx_t *ctx) {
-    if (ctx->render_states[D3DRS_STENCILENABLE]) {
-        fprintf(stderr, "[d3d9] draw: stencil is not supported by the Metal backend\n");
+    if (ctx->render_states[D3DRS_STENCILENABLE] && !ctx->ds_has_stencil) {
+        /* Stencil is real for D24S8/D24FS8; a depth-only format has no
+         * stencil attachment, so enabling it must be an honest error. */
+        fprintf(stderr, "[d3d9] draw: stencil enabled without a stencil format\n");
         return 1;
     }
     if (ctx->render_states[D3DRS_DEPTHBIAS]) {
@@ -1473,13 +1740,6 @@ static int dev9_draw_blocked(const d3d9_device_ctx_t *ctx) {
     }
     if (ctx->render_states[D3DRS_SLOPESCALEDEPTHBIAS]) {
         fprintf(stderr, "[d3d9] draw: D3DRS_SLOPESCALEDEPTHBIAS is not supported by the Metal backend\n");
-        return 1;
-    }
-    if (ctx->render_states[D3DRS_COLORWRITEENABLE] != 0xFu ||
-        ctx->render_states[D3DRS_COLORWRITEENABLE1] != 0xFu ||
-        ctx->render_states[D3DRS_COLORWRITEENABLE2] != 0xFu ||
-        ctx->render_states[D3DRS_COLORWRITEENABLE3] != 0xFu) {
-        fprintf(stderr, "[d3d9] draw: color write masks are not supported by the Metal backend\n");
         return 1;
     }
     if (ctx->render_states[D3DRS_SEPARATEALPHABLENDENABLE]) {
@@ -1494,8 +1754,9 @@ static int dev9_draw_blocked(const d3d9_device_ctx_t *ctx) {
             return 1;
         }
     }
-    /* BLENDOP's public default is D3DBLENDOP_ADD; the HLE stores 0 for unset. */
-    if (ctx->render_states[D3DRS_BLENDOP] &&
+    /* BLENDOP's public default is D3DBLENDOP_ADD; the HLE stores 0 for unset.
+     * A backend with set_blend_op applies it; others must refuse. */
+    if (!(hle_d3d9_gpu && hle_d3d9_gpu->set_blend_op) && ctx->render_states[D3DRS_BLENDOP] &&
         ctx->render_states[D3DRS_BLENDOP] != D3DBLENDOP_ADD) {
         fprintf(stderr, "[d3d9] draw: D3DRS_BLENDOP != D3DBLENDOP_ADD is not supported by the Metal backend\n");
         return 1;
@@ -1513,19 +1774,38 @@ void dev9_SetRenderState(void) {
     uint32_t self = A32(0);
     uint32_t state = A32(1);
     uint32_t val = A32(2);
+    /* A null device handle (e.g. CreateDevice failed and the title kept the
+     * zero handle) must be an honest error, not a crash in OBJ_CTX(0). This is
+     * defence in depth: the reported first-SetRenderState crash was a stale
+     * build (missing header dependencies), not a null device. */
+    if (!self) {
+        fprintf(stderr, "[d3d9] SetRenderState on a null device (state %u)\n", state);
+        FAIL_RET(D3DERR_INVALIDCALL, 3);
+    }
     d3d9_device_ctx_t *ctx = (d3d9_device_ctx_t *)OBJ_CTX(self);
     if (!dev9_rs_valid(state, val)) {
         fprintf(stderr, "[d3d9] SetRenderState(state %u, value 0x%x): invalid value for state\n", state, val);
-        RET(D3DERR_INVALIDCALL, 3);
+        FAIL_RET(D3DERR_INVALIDCALL, 3);
     }
     if (state == 4034u /* D3DRS_SRGBWRITEENABLE */) {
-        ctx->srgb_write = val ? 1u : 0u;
-        hle_d3d9_metal_set_srgb_write((int)ctx->srgb_write);
+        uint32_t v = val ? 1u : 0u;
+        if (ctx->srgb_write == v) { g_state_cache.rs_skipped++; RET(D3D_OK, 3); }
+        ctx->srgb_write = v;
+        hle_d3d9_metal_set_srgb_write((int)v);
+        g_state_cache.rs_written++;
         RET(D3D_OK, 3);
     }
     if (state < MAX_RENDER_STATES) {
+        if (ctx->render_states[state] == val) {
+            /* BeginStateBlock records a state even if its value does not
+             * change, so the block can restore it after a later mutation. */
+            if (ctx->sb_rec) sb9_mark(ctx, SBK_RS, state, 1);
+            g_state_cache.rs_skipped++;
+            RET(D3D_OK, 3);
+        }
         ctx->render_states[state] = val;
         sb9_mark(ctx, SBK_RS, state, 1);
+        g_state_cache.rs_written++;
     }
     RET(D3D_OK, 3);
 }
@@ -1534,7 +1814,7 @@ void dev9_GetRenderState(void) {
     uint32_t self = A32(0);
     uint32_t state = A32(1);
     uint32_t pVal = A32(2);
-    if (!pVal) RET(D3DERR_INVALIDCALL, 3);
+    if (!pVal) FAIL_RET(D3DERR_INVALIDCALL, 3);
     d3d9_device_ctx_t *ctx = (d3d9_device_ctx_t *)OBJ_CTX(self);
     if (state == 4034u) MEM32(pVal) = ctx->srgb_write;
     else if (state < MAX_RENDER_STATES) {
@@ -1561,7 +1841,7 @@ void dev9_CreateStateBlock(void) {
     d3d9_device_ctx_t *dev = (d3d9_device_ctx_t *)OBJ_CTX(self);
     if (!ppSB || !dev || dev->recording_state_block ||
         (type != D3DSBT_ALL && type != D3DSBT_PIXELSTATE && type != D3DSBT_VERTEXSTATE))
-        RET(D3DERR_INVALIDCALL, 3);
+        FAIL_RET(D3DERR_INVALIDCALL, 3);
     d3d9_sb_ctx_t *ctx = (d3d9_sb_ctx_t *)calloc(1, sizeof(*ctx));
     if (!ctx) RET(0x8007000Eu, 3);  /* E_OUTOFMEMORY */
     ctx->device = self;
@@ -1573,7 +1853,7 @@ void dev9_CreateStateBlock(void) {
 
 void dev9_BeginStateBlock(void) {
     d3d9_device_ctx_t *dev = (d3d9_device_ctx_t *)OBJ_CTX(A32(0));
-    if (!dev || dev->recording_state_block) RET(D3DERR_INVALIDCALL, 1);
+    if (!dev || dev->recording_state_block) FAIL_RET(D3DERR_INVALIDCALL, 1);
     if (!sb9_begin_record(dev)) RET(0x8007000Eu, 1);  /* E_OUTOFMEMORY */
     RET(D3D_OK, 1);
 }
@@ -1581,14 +1861,14 @@ void dev9_BeginStateBlock(void) {
 void dev9_EndStateBlock(void) {
     uint32_t self = A32(0), ppSB = A32(1);
     d3d9_device_ctx_t *dev = (d3d9_device_ctx_t *)OBJ_CTX(self);
-    if (!dev || !dev->recording_state_block) RET(D3DERR_INVALIDCALL, 2);
+    if (!dev || !dev->recording_state_block) FAIL_RET(D3DERR_INVALIDCALL, 2);
     if (!ppSB) {                       /* the recording ends, nothing is kept */
         sb9_abort_record(dev);
         d3d9_device_push_backend(dev);
-        RET(D3DERR_INVALIDCALL, 2);
+        FAIL_RET(D3DERR_INVALIDCALL, 2);
     }
     d3d9_sb_ctx_t *ctx = sb9_end_record(dev);
-    if (!ctx) RET(D3DERR_INVALIDCALL, 2);
+    if (!ctx) FAIL_RET(D3DERR_INVALIDCALL, 2);
     MEM32(ppSB) = sb_wrap(self, ctx);
     RET(D3D_OK, 2);
 }
@@ -1599,7 +1879,7 @@ void dev9_GetTexture(void) {
     uint32_t self = A32(0);
     uint32_t stage = A32(1);
     uint32_t ppTex = A32(2);
-    if (!ppTex) RET(D3DERR_INVALIDCALL, 3);
+    if (!ppTex) FAIL_RET(D3DERR_INVALIDCALL, 3);
     d3d9_device_ctx_t *ctx = (d3d9_device_ctx_t *)OBJ_CTX(self);
     if (stage < MAX_SAMPLERS) {
         MEM32(ppTex) = ctx->textures[stage];
@@ -1616,7 +1896,15 @@ void dev9_SetTexture(void) {
     uint32_t pTex = A32(2);
     d3d9_device_ctx_t *ctx = (d3d9_device_ctx_t *)OBJ_CTX(self);
     if (stage < MAX_SAMPLERS) {
+        if (ctx->textures[stage] == pTex) {
+            if (ctx->sb_rec) sb9_mark(ctx, SBK_TEX, stage, 1);
+            g_state_cache.tex_skipped++;
+            RET(D3D_OK, 3);
+        }
+        bind_ref(pTex);
+        uint32_t old_tex = ctx->textures[stage];
         ctx->textures[stage] = pTex;
+        bind_unref(old_tex);
         sb9_mark(ctx, SBK_TEX, stage, 1);
         if (hle_d3d9_gpu && hle_d3d9_gpu->set_sampler) {
             hle_d3d9_gpu->set_sampler(stage, gpu_texture_of(pTex));
@@ -1624,6 +1912,7 @@ void dev9_SetTexture(void) {
         if (stage == 0 && hle_d3d9_gpu && hle_d3d9_gpu->set_texture) {
             hle_d3d9_gpu->set_texture(gpu_texture_of(pTex));
         }
+        g_state_cache.tex_written++;
     }
     RET(D3D_OK, 3);
 }
@@ -1633,7 +1922,7 @@ void dev9_GetTextureStageState(void) {
     uint32_t stage = A32(1);
     uint32_t type = A32(2);
     uint32_t pVal = A32(3);
-    if (!pVal) RET(D3DERR_INVALIDCALL, 4);
+    if (!pVal) FAIL_RET(D3DERR_INVALIDCALL, 4);
     d3d9_device_ctx_t *ctx = (d3d9_device_ctx_t *)OBJ_CTX(self);
     if (stage < MAX_TEXTURE_STAGES && type < MAX_TSS) {
         MEM32(pVal) = ctx->texture_stage_states[stage][type];
@@ -1650,8 +1939,14 @@ void dev9_SetTextureStageState(void) {
     uint32_t val = A32(3);
     d3d9_device_ctx_t *ctx = (d3d9_device_ctx_t *)OBJ_CTX(self);
     if (stage < MAX_TEXTURE_STAGES && type < MAX_TSS) {
+        if (ctx->texture_stage_states[stage][type] == val) {
+            if (ctx->sb_rec) sb9_mark(ctx, SBK_TSS, stage * 64 + type, 1);
+            g_state_cache.tss_skipped++;
+            RET(D3D_OK, 4);
+        }
         ctx->texture_stage_states[stage][type] = val;
         sb9_mark(ctx, SBK_TSS, stage * 64 + type, 1);
+        g_state_cache.tss_written++;
     }
     RET(D3D_OK, 4);
 }
@@ -1661,7 +1956,7 @@ void dev9_GetSamplerState(void) {
     uint32_t sampler = A32(1);
     uint32_t type = A32(2);
     uint32_t pVal = A32(3);
-    if (!pVal) RET(D3DERR_INVALIDCALL, 4);
+    if (!pVal) FAIL_RET(D3DERR_INVALIDCALL, 4);
     d3d9_device_ctx_t *ctx = (d3d9_device_ctx_t *)OBJ_CTX(self);
     if (sampler < MAX_SAMPLERS && type < MAX_SAMPLER_STATES) {
         MEM32(pVal) = ctx->sampler_states[sampler][type];
@@ -1682,9 +1977,18 @@ void dev9_SetSamplerState(void) {
     uint32_t val = A32(3);
     d3d9_device_ctx_t *ctx = (d3d9_device_ctx_t *)OBJ_CTX(self);
     if (sampler < MAX_SAMPLERS && type < MAX_SAMPLER_STATES) {
-        ctx->sampler_states[sampler][type] = val;
-        sb9_mark(ctx, SBK_SAMP, sampler * 16 + type, 1);
+        if (ctx->sampler_states[sampler][type] != val) {
+            ctx->sampler_states[sampler][type] = val;
+            sb9_mark(ctx, SBK_SAMP, sampler * 16 + type, 1);
+            g_state_cache.samp_written++;
+        } else {
+            if (ctx->sb_rec) sb9_mark(ctx, SBK_SAMP, sampler * 16 + type, 1);
+            g_state_cache.samp_skipped++;
+        }
     }
+    /* The Metal backend currently maps every sampler stage onto one global
+     * sampler. Push even an unchanged per-stage value: a later stage may have
+     * changed that global state, and repeating the value must restore it. */
     hle_d3d9_metal_set_sampler_state(sampler, type, val);
     RET(D3D_OK, 4);
 }
@@ -1698,17 +2002,17 @@ void dev9_ValidateDevice(void) {
     uint32_t pPasses = A32(1);
     if (!pPasses) {
         fprintf(stderr, "[d3d9] ValidateDevice: NULL pNumPasses\n");
-        RET(D3DERR_INVALIDCALL, 2);
+        FAIL_RET(D3DERR_INVALIDCALL, 2);
     }
     fprintf(stderr, "[d3d9] ValidateDevice: hardware pass validation not available\n");
-    RET(D3DERR_NOTAVAILABLE, 2);
+    FAIL_RET(D3DERR_NOTAVAILABLE, 2);
 }
 
 /* Guest ABI: (this, PaletteNumber, PALETTEENTRY[256]). All 256 entries are
  * transferred; a palette number outside the D3D9 range is an invalid call. */
 void dev9_SetPaletteEntries(void) {
     uint32_t self = A32(0), pal = A32(1), pEntries = A32(2);
-    if (!pEntries || pal >= D3D9_MAX_PALETTES) RET(D3DERR_INVALIDCALL, 3);
+    if (!pEntries || pal >= D3D9_MAX_PALETTES) FAIL_RET(D3DERR_INVALIDCALL, 3);
     d3d9_device_ctx_t *ctx = (d3d9_device_ctx_t *)OBJ_CTX(self);
     memcpy(ctx->palette[pal], hle_ptr(pEntries), D3D9_PALETTE_ENTRIES * 4);
     sb9_mark(ctx, SBK_PALETTE, pal, 1);
@@ -1716,7 +2020,7 @@ void dev9_SetPaletteEntries(void) {
 }
 void dev9_GetPaletteEntries(void) {
     uint32_t self = A32(0), pal = A32(1), pEntries = A32(2);
-    if (!pEntries || pal >= D3D9_MAX_PALETTES) RET(D3DERR_INVALIDCALL, 3);
+    if (!pEntries || pal >= D3D9_MAX_PALETTES) FAIL_RET(D3DERR_INVALIDCALL, 3);
     d3d9_device_ctx_t *ctx = (d3d9_device_ctx_t *)OBJ_CTX(self);
     memcpy(hle_ptr(pEntries), ctx->palette[pal], D3D9_PALETTE_ENTRIES * 4);
     RET(D3D_OK, 3);
@@ -1736,7 +2040,7 @@ void dev9_GetCurrentTexturePalette(void) {
 void dev9_SetScissorRect(void) {
     uint32_t self = A32(0);
     uint32_t pRect = A32(1);
-    if (!pRect) RET(D3DERR_INVALIDCALL, 2);
+    if (!pRect) FAIL_RET(D3DERR_INVALIDCALL, 2);
     D3DRECT *r = (D3DRECT *)hle_ptr(pRect);
     /* D3D9 rectangles have an inclusive upper-left and an exclusive lower-right
      * corner; left > right or top > bottom cannot describe a rendering area,
@@ -1745,7 +2049,7 @@ void dev9_SetScissorRect(void) {
     if (r->x1 > r->x2 || r->y1 > r->y2) {
         fprintf(stderr, "[d3d9] SetScissorRect: inverted rect (%d,%d)-(%d,%d)\n",
                 r->x1, r->y1, r->x2, r->y2);
-        RET(D3DERR_INVALIDCALL, 2);
+        FAIL_RET(D3DERR_INVALIDCALL, 2);
     }
     d3d9_device_ctx_t *ctx = (d3d9_device_ctx_t *)OBJ_CTX(self);
     memcpy(&ctx->scissor_rect, r, sizeof(D3DRECT));
@@ -1756,7 +2060,7 @@ void dev9_SetScissorRect(void) {
 void dev9_GetScissorRect(void) {
     uint32_t self = A32(0);
     uint32_t pRect = A32(1);
-    if (!pRect) RET(D3DERR_INVALIDCALL, 2);
+    if (!pRect) FAIL_RET(D3DERR_INVALIDCALL, 2);
     d3d9_device_ctx_t *ctx = (d3d9_device_ctx_t *)OBJ_CTX(self);
     memcpy(hle_ptr(pRect), &ctx->scissor_rect, sizeof(D3DRECT));
     RET(D3D_OK, 2);
@@ -1815,46 +2119,165 @@ static uint32_t fvf_stride(uint32_t fvf) {
     return s ? s : 32;
 }
 
-static void *ensure_ffp_pipeline(d3d9_device_ctx_t *ctx, uint32_t *out_stride) {
-    uint32_t fvf = ctx->fvf;
-    if (!fvf) {
-        if (out_stride) *out_stride = 0;
-        return NULL;
+/* Public D3D9: D3DRS_ALPHATESTENABLE is part of the output merger and applies
+ * to translated pixel shaders too. The FFP generator already emits the
+ * discard; add the same comparison to a translated ps_main before it returns.
+ * The literal func/ref become part of the MSL, hence part of the pipeline
+ * cache key, so a state change gets its own correct pipeline. */
+static const char *d3d9_alpha_op(uint32_t func) {
+    switch (func) {
+    case 2: return "<";
+    case 3: return "==";
+    case 4: return "<=";
+    case 5: return ">";
+    case 6: return "!=";
+    case 7: return ">=";
+    default: return NULL;
     }
-    if (out_stride) *out_stride = fvf_stride(fvf);
+}
+static void *create_ps_pipeline(d3d9_device_ctx_t *ctx, const char *vs_msl,
+                                d3d9_shader_ctx_t *ps) {
+    if (!hle_d3d9_gpu || !hle_d3d9_gpu->create_pipeline || !ps || !ps->msl) return NULL;
+    const char *ps_msl = ps->msl;
+    char *patched = NULL;
+    if (ctx && ctx->render_states[D3DRS_ALPHATESTENABLE]) {
+        uint32_t func = ctx->render_states[D3DRS_ALPHAFUNC];
+        uint32_t ref = ctx->render_states[D3DRS_ALPHAREF] & 0xFFu;
+        const char *op = d3d9_alpha_op(func);
+        const char *ret = strstr(ps_msl, "return d3d9_pack(s);");
+        if (ret) {
+            char snippet[128];
+            if (func == 1) snprintf(snippet, sizeof snippet, "discard_fragment();\n    ");
+            else if (op) snprintf(snippet, sizeof snippet,
+                                  "if (!(s.oC[0].a * 255.0f %s %.1ff)) discard_fragment();\n    ",
+                                  op, (float)ref);
+            else snippet[0] = 0;   /* D3DCMP_ALWAYS and the default need none */
+            if (snippet[0]) {
+                size_t pre = (size_t)(ret - ps_msl), sn = strlen(snippet);
+                patched = (char *)malloc(strlen(ps_msl) + sn + 1);
+                if (patched) {
+                    memcpy(patched, ps_msl, pre);
+                    memcpy(patched + pre, snippet, sn);
+                    memcpy(patched + pre + sn, ret, strlen(ret) + 1);
+                    ps_msl = patched;
+                }
+            }
+        }
+    }
+    void *pipe = hle_d3d9_gpu->create_pipeline(vs_msl, ps_msl);
+    free(patched);
+    return pipe;
+}
 
+/* Element size for the declaration types the fixed-function generator accepts.
+ * Anything else is reported as unsupported, never silently drawn. */
+static uint32_t ffp_decl_type_size(uint32_t type) {
+    static const uint8_t sz[18] = { 4, 8, 12, 16, 4, 4, 8, 16, 4, 8, 16, 4, 8, 4, 4, 4, 8, 0 };
+    return type < 18 ? sz[type] : 0;
+}
+
+/* Translate a public IDirect3DVertexDeclaration9 into the equivalent FVF bits
+ * understood by the FFP MSL generator. Public D3D9 allows either SetFVF or
+ * SetVertexDeclaration; DrawPrimitiveUP previously only honoured SetFVF. */
+static uint32_t ffp_decl_fvf(const D3DVERTEXELEMENT9 *e, uint32_t n, uint32_t *out_stride) {
+    uint32_t fvf = 0, stride = 0;
+    for (uint32_t i = 0; i < n; i++) {
+        const D3DVERTEXELEMENT9 *q = &e[i];
+        if (q->Stream == 0xFF || q->Type == D3DDECLTYPE_UNUSED) break;
+        if (q->Stream != 0) continue;
+        uint32_t sz = ffp_decl_type_size(q->Type);
+        if (!sz) return 0;
+        if ((uint32_t)q->Offset + sz > stride) stride = (uint32_t)q->Offset + sz;
+        switch (q->Usage) {
+        case D3DDECLUSAGE_POSITION:
+            if (q->Type != D3DDECLTYPE_FLOAT3 || q->UsageIndex != 0) return 0;
+            fvf |= D3D9_FVF_XYZ;
+            break;
+        case D3DDECLUSAGE_POSITIONT:
+            if (q->Type != D3DDECLTYPE_FLOAT4 || q->UsageIndex != 0) return 0;
+            fvf |= D3D9_FVF_XYZRHW;
+            break;
+        case D3DDECLUSAGE_NORMAL:
+            if (q->Type != D3DDECLTYPE_FLOAT3 || q->UsageIndex != 0) return 0;
+            fvf |= D3D9_FVF_NORMAL;
+            break;
+        case D3DDECLUSAGE_COLOR:
+            if (q->Type != D3DDECLTYPE_D3DCOLOR) return 0;
+            if (q->UsageIndex == 0) fvf |= D3D9_FVF_DIFFUSE;
+            else if (q->UsageIndex == 1) fvf |= D3D9_FVF_SPECULAR;
+            else return 0;
+            break;
+        case D3DDECLUSAGE_TEXCOORD:
+            if (q->Type != D3DDECLTYPE_FLOAT2 || q->UsageIndex >= 8) return 0;
+            fvf |= 1u << (D3D9_FVF_TEXCOUNT_SHIFT + q->UsageIndex);
+            break;
+        default:
+            return 0;
+        }
+    }
+    if (!(fvf & (D3D9_FVF_XYZ | D3D9_FVF_XYZRHW))) return 0;
+    if (out_stride) *out_stride = stride;
+    return fvf;
+}
+
+/* decl_elems/decl_n are the bound vertex declaration when no FVF is set. */
+static void *ensure_ffp_pipeline_ex(d3d9_device_ctx_t *ctx, uint32_t *out_stride,
+                                    const D3DVERTEXELEMENT9 *decl_elems, uint32_t decl_n) {
+    uint32_t fvf = ctx->fvf;
     /* Construct vertex elements to set vertex decl for FVF */
     D3DVERTEXELEMENT9 elems[16];
     uint32_t nelems = 0;
     uint16_t off = 0;
-    if (fvf & D3D9_FVF_XYZ) {
-        elems[nelems++] = (D3DVERTEXELEMENT9){ 0, off, D3DDECLTYPE_FLOAT3, 0, D3DDECLUSAGE_POSITION, 0 };
-        off += 12;
-    } else if (fvf & D3D9_FVF_XYZRHW) {
-        elems[nelems++] = (D3DVERTEXELEMENT9){ 0, off, D3DDECLTYPE_FLOAT4, 0, D3DDECLUSAGE_POSITIONT, 0 };
-        off += 16;
-    }
-    if (fvf & D3D9_FVF_NORMAL) {
-        elems[nelems++] = (D3DVERTEXELEMENT9){ 0, off, D3DDECLTYPE_FLOAT3, 0, D3DDECLUSAGE_NORMAL, 0 };
-        off += 12;
-    }
-    if (fvf & D3D9_FVF_DIFFUSE) {
-        elems[nelems++] = (D3DVERTEXELEMENT9){ 0, off, D3DDECLTYPE_D3DCOLOR, 0, D3DDECLUSAGE_COLOR, 0 };
-        off += 4;
-    }
-    if (fvf & D3D9_FVF_SPECULAR) {
-        elems[nelems++] = (D3DVERTEXELEMENT9){ 0, off, D3DDECLTYPE_D3DCOLOR, 0, D3DDECLUSAGE_COLOR, 1 };
-        off += 4;
-    }
-    uint32_t tc = (fvf & D3D9_FVF_TEXCOUNT_MASK) >> D3D9_FVF_TEXCOUNT_SHIFT;
-    for (uint32_t i = 0; i < tc && i < 8; i++) {
-        elems[nelems++] = (D3DVERTEXELEMENT9){ 0, off, D3DDECLTYPE_FLOAT2, 0, D3DDECLUSAGE_TEXCOORD, (uint8_t)i };
-        off += 8;
+    uint32_t decl_stride = 0;
+    if (!fvf && decl_elems && decl_n) {
+        fvf = ffp_decl_fvf(decl_elems, decl_n, &decl_stride);
+        if (!fvf) {
+            if (out_stride) *out_stride = 0;
+            return NULL;
+        }
+        for (uint32_t i = 0; i < decl_n && nelems < 15; i++) {
+            if (decl_elems[i].Stream == 0xFF || decl_elems[i].Type == D3DDECLTYPE_UNUSED) break;
+            if (decl_elems[i].Stream == 0) elems[nelems++] = decl_elems[i];
+        }
+        if (out_stride) *out_stride = decl_stride;
+    } else {
+        if (!fvf) {
+            if (out_stride) *out_stride = 0;
+            return NULL;
+        }
+        if (out_stride) *out_stride = fvf_stride(fvf);
+        if (fvf & D3D9_FVF_XYZ) {
+            elems[nelems++] = (D3DVERTEXELEMENT9){ 0, off, D3DDECLTYPE_FLOAT3, 0, D3DDECLUSAGE_POSITION, 0 };
+            off += 12;
+        } else if (fvf & D3D9_FVF_XYZRHW) {
+            elems[nelems++] = (D3DVERTEXELEMENT9){ 0, off, D3DDECLTYPE_FLOAT4, 0, D3DDECLUSAGE_POSITIONT, 0 };
+            off += 16;
+        }
+        if (fvf & D3D9_FVF_NORMAL) {
+            elems[nelems++] = (D3DVERTEXELEMENT9){ 0, off, D3DDECLTYPE_FLOAT3, 0, D3DDECLUSAGE_NORMAL, 0 };
+            off += 12;
+        }
+        if (fvf & D3D9_FVF_DIFFUSE) {
+            elems[nelems++] = (D3DVERTEXELEMENT9){ 0, off, D3DDECLTYPE_D3DCOLOR, 0, D3DDECLUSAGE_COLOR, 0 };
+            off += 4;
+        }
+        if (fvf & D3D9_FVF_SPECULAR) {
+            elems[nelems++] = (D3DVERTEXELEMENT9){ 0, off, D3DDECLTYPE_D3DCOLOR, 0, D3DDECLUSAGE_COLOR, 1 };
+            off += 4;
+        }
+        uint32_t tc = (fvf & D3D9_FVF_TEXCOUNT_MASK) >> D3D9_FVF_TEXCOUNT_SHIFT;
+        for (uint32_t i = 0; i < tc && i < 8; i++) {
+            elems[nelems++] = (D3DVERTEXELEMENT9){ 0, off, D3DDECLTYPE_FLOAT2, 0, D3DDECLUSAGE_TEXCOORD, (uint8_t)i };
+            off += 8;
+        }
     }
     elems[nelems] = (D3DVERTEXELEMENT9){ 0xFF, 0, D3DDECLTYPE_UNUSED, 0, 0, 0 };
     if (hle_d3d9_gpu && hle_d3d9_gpu->set_vertex_decl) {
         hle_d3d9_gpu->set_vertex_decl(elems, nelems);
     }
+
+    /* tc is derived from the effective format (FVF or declaration). */
+    uint32_t tc = (fvf & D3D9_FVF_TEXCOUNT_MASK) >> D3D9_FVF_TEXCOUNT_SHIFT;
 
     /* Build d3d9_ffp_desc_t */
     d3d9_ffp_desc_t desc;
@@ -1890,11 +2313,16 @@ static void *ensure_ffp_pipeline(d3d9_device_ctx_t *ctx, uint32_t *out_stride) {
         uint32_t tci = ctx->texture_stage_states[i][TSS_TEXCOORDINDEX];
         uint32_t ttf = ctx->texture_stage_states[i][TSS_TEXTURETRANSFORMFLAGS];
         uint32_t cst = ctx->texture_stage_states[i][TSS_CONSTANT];
-        stages[i].color_op = cop ? cop : (ctx->textures[i] ? D3D9_TEXOP_MODULATE : D3D9_TEXOP_DISABLE);
+        /* Public D3D9 (D3DTSS_COLOROP): stage 0 defaults to D3DTOP_MODULATE,
+         * every higher stage to D3DTOP_DISABLE.  Deriving the default from
+         * "a texture is bound" made stage 1+ silently modulate away the
+         * previous stage's colour when an app never touched their op. */
+        stages[i].color_op = cop ? cop : ((i == 0 && ctx->textures[i]) ? D3D9_TEXOP_MODULATE : D3D9_TEXOP_DISABLE);
         stages[i].color_arg0 = ca0 & 0x3Fu;
         stages[i].color_arg1 = ca1 & 0x3Fu;
         stages[i].color_arg2 = ca2 & 0x3Fu;
-        stages[i].alpha_op = aop ? aop : (ctx->textures[i] ? D3D9_TEXOP_SELECTARG1 : D3D9_TEXOP_DISABLE);
+        /* Public D3D9 (D3DTSS_ALPHAOP): SELECTARG1 on stage 0, DISABLE above. */
+        stages[i].alpha_op = aop ? aop : ((i == 0 && ctx->textures[i]) ? D3D9_TEXOP_SELECTARG1 : D3D9_TEXOP_DISABLE);
         stages[i].alpha_arg0 = aa0 & 0x3Fu;
         stages[i].alpha_arg1 = aa1 & 0x3Fu;
         stages[i].alpha_arg2 = aa2 & 0x3Fu;
@@ -1945,6 +2373,12 @@ static void *ensure_ffp_pipeline(d3d9_device_ctx_t *ctx, uint32_t *out_stride) {
         uint32_t fm = ctx->render_states[D3DRS_FOGTABLEMODE];
         if (!fm) fm = ctx->render_states[D3DRS_FOGVERTEXMODE];
         desc.fog_mode = fm ? fm : D3D9_FOG_LINEAR;
+        /* Public D3D9: FOGTABLEMODE != 0 selects per-pixel (table) fog and
+         * RANGEFOGENABLE switches vertex fog to the camera-to-vertex distance.
+         * The generator in d3d9_ffp.c consumes both fields; leaving them zero
+         * silently kept table/range fog on the plain vertex-fog path. */
+        desc.fog_table_mode = ctx->render_states[D3DRS_FOGTABLEMODE];
+        desc.range_fog_enable = ctx->render_states[D3DRS_RANGEFOGENABLE] ? 1u : 0u;
         uint32_t fcolor = ctx->render_states[D3DRS_FOGCOLOR];
         desc.fog_color = fcolor;
         uint32_t fstart = ctx->render_states[D3DRS_FOGSTART];
@@ -2091,10 +2525,34 @@ static void *ensure_ffp_pipeline(d3d9_device_ctx_t *ctx, uint32_t *out_stride) {
     }
     void *pipe = NULL;
     if (hle_d3d9_gpu && hle_d3d9_gpu->create_pipeline) {
-        pipe = hle_d3d9_gpu->create_pipeline(msl, msl);
+        /* A pixel shader bound without a vertex shader runs after the
+         * fixed-function vertex stage (public D3D9 pipeline). Ignoring it
+         * drew post-processing quads with fixed-function texturing instead. */
+        d3d9_shader_ctx_t *ps = ctx->pixel_shader ? (d3d9_shader_ctx_t *)OBJ_CTX(ctx->pixel_shader) : NULL;
+        if (ps && ps->msl) {
+            size_t n = strlen(msl);
+            char *mixed = (char *)malloc(n + 32);
+            if (mixed) {
+                memcpy(mixed, "// FFP_VS_FOR_PS\n", 17);
+                memcpy(mixed + 17, msl, n + 1);
+                pipe = create_ps_pipeline(ctx, mixed, ps);
+                free(mixed);
+            }
+            if (!pipe) fprintf(stderr, "[d3d9] ERROR fixed-function vertex + pixel shader pipeline unavailable\n");
+        } else if (ctx->pixel_shader) {
+            fprintf(stderr, "[d3d9] ERROR pixel shader 0x%x has no translation; drawn without it\n", ctx->pixel_shader);
+            pipe = hle_d3d9_gpu->create_pipeline(msl, msl);
+        } else {
+            pipe = hle_d3d9_gpu->create_pipeline(msl, msl);
+        }
     }
     free(msl);
     return pipe;
+}
+
+/* Other draw paths keep their previous FVF-only behaviour. */
+static void *ensure_ffp_pipeline(d3d9_device_ctx_t *ctx, uint32_t *out_stride) {
+    return ensure_ffp_pipeline_ex(ctx, out_stride, NULL, 0);
 }
 
 static void *ensure_dynamic_ib(d3d9_device_ctx_t *ctx, uint32_t size) {
@@ -2114,6 +2572,51 @@ static void *ensure_dynamic_ib(d3d9_device_ctx_t *ctx, uint32_t size) {
     return ctx->dynamic_ib;
 }
 
+/* Public SM3 rule: vs_3_0/ps_3_0 may not be mixed with another shader model
+ * or the fixed-function pipeline. major 0 denotes a null (FFP) shader. */
+
+static int draw_shader_pair_invalid(d3d9_device_ctx_t *ctx, const char *caller) {
+    uint32_t vm = 0, pm = 0;
+    /* A stage without a bound shader is the fixed-function default; it is
+     * handled by the shader-model helper itself, not by draw-time rejection
+     * (a program may legitimately set only one stage). */
+    if (!ctx->vertex_shader || !ctx->pixel_shader) return 0;
+    if (ctx->vertex_shader) {
+        d3d9_shader_ctx_t *vs = (d3d9_shader_ctx_t *)OBJ_CTX(ctx->vertex_shader);
+        if (vs && vs->tokens) vm = (vs->tokens[0] >> 8u) & 0xFu;
+    }
+    if (ctx->pixel_shader) {
+        d3d9_shader_ctx_t *ps = (d3d9_shader_ctx_t *)OBJ_CTX(ctx->pixel_shader);
+        if (ps && ps->tokens) pm = (ps->tokens[0] >> 8u) & 0xFu;
+    }
+    char err[256] = {0};
+    if (d3d9_shader_pair_valid(vm, pm, err, sizeof err)) return 0;
+    /* The debug runtime refuses such pairs; the retail runtime does not
+     * validate them at draw time. HLE_D3D9_RETAIL_PAIRS=1 selects the retail
+     * behaviour: the draw goes ahead, reported once. */
+    static int retail = -1;
+    if (retail < 0) { const char *e = getenv("HLE_D3D9_RETAIL_PAIRS"); retail = e && *e == '1'; }
+    if (retail) {
+        static int told;
+        if (!told++) fprintf(stderr, "[d3d9] %s: %s (drawn: retail runtime behaviour)\n", caller, err);
+        return 0;
+    }
+    fprintf(stderr, "[d3d9] %s: %s\n", caller, err);
+    return 1;
+}
+
+/* SetStreamSource OffsetInBytes (public D3D9): vertex i of stream 0 is fetched
+ * at offset + i * stride. The offset is a byte offset and need not be a
+ * multiple of the stride, so it is handed to the backend as-is; folding it
+ * into vertexStart/baseVertex loses that byte precision and rejects legal
+ * draws. The mock-GPU selftests do not link d3d9_metal.m. */
+__attribute__((weak)) void hle_d3d9_metal_set_vertex_stream0(uint32_t offset, uint32_t stride) {
+    (void)offset; (void)stride;
+}
+static void push_stream0(d3d9_device_ctx_t *ctx, uint32_t stride) {
+    hle_d3d9_metal_set_vertex_stream0(ctx->streams[0].offset, stride);
+}
+
 void dev9_DrawPrimitive(void) {
     /* (this, PrimitiveType, StartVertex, PrimitiveCount) */
     uint32_t self = A32(0);
@@ -2125,7 +2628,8 @@ void dev9_DrawPrimitive(void) {
     apply_render_state(ctx);
     apply_shader_resources(ctx);
 
-    if (dev9_draw_blocked(ctx)) RET(D3DERR_NOTAVAILABLE, 4);
+    if (dev9_draw_blocked(ctx)) FAIL_RET(D3DERR_NOTAVAILABLE, 4);
+    if (draw_shader_pair_invalid(ctx, "DrawPrimitive")) FAIL_RET(D3DERR_INVALIDCALL, 4);
 
     /* Public docs: non-indexed instancing is not hardware accelerated and is
      * not supported by this backend. Never report a false OK for it. */
@@ -2133,7 +2637,7 @@ void dev9_DrawPrimitive(void) {
         uint32_t f = ctx->streams[i].freq;
         if ((f & D3DSTREAMSOURCE_INDEXEDDATA) || (f & D3DSTREAMSOURCE_INSTANCEDATA)) {
             fprintf(stderr, "[d3d9] DrawPrimitive: non-indexed instancing is not supported\n");
-            RET(D3DERR_INVALIDCALL, 4);
+            FAIL_RET(D3DERR_INVALIDCALL, 4);
         }
     }
 
@@ -2145,6 +2649,11 @@ void dev9_DrawPrimitive(void) {
             if (vbc) vb = vbc->gpu_buf;
             if (ctx->streams[0].stride) stride = ctx->streams[0].stride;
         }
+        /* The FVF declaration has no explicit stream stride; its natural size
+         * is the fallback. Publish offset/stride before any pipeline is built:
+         * the Metal vertex descriptor is created inside create_pipeline(). */
+        if (!ctx->streams[0].stride && ctx->fvf) stride = fvf_stride(ctx->fvf);
+        push_stream0(ctx, stride);
 
         int use_ffp = 0;
         void *pipe = NULL;
@@ -2152,20 +2661,18 @@ void dev9_DrawPrimitive(void) {
             d3d9_shader_ctx_t *vs = (d3d9_shader_ctx_t *)OBJ_CTX(ctx->vertex_shader);
             d3d9_shader_ctx_t *ps = (d3d9_shader_ctx_t *)OBJ_CTX(ctx->pixel_shader);
             if (vs && ps && vs->msl && ps->msl && hle_d3d9_gpu->create_pipeline) {
-                pipe = hle_d3d9_gpu->create_pipeline(vs->msl, ps->msl);
+                pipe = create_ps_pipeline(ctx, vs->msl, ps);
             }
             if (!pipe) {
                 fprintf(stderr, "[d3d9] DrawPrimitive: shader pipeline unavailable\n");
-                RET(D3DERR_INVALIDCALL, 4);
+                FAIL_RET(D3DERR_INVALIDCALL, 4);
             }
         } else if (ctx->fvf) {
             use_ffp = 1;
-            uint32_t ffp_stride = 0;
-            pipe = ensure_ffp_pipeline(ctx, &ffp_stride);
-            if (ffp_stride && !ctx->streams[0].stride) stride = ffp_stride;
+            pipe = ensure_ffp_pipeline(ctx, NULL);
             if (!pipe) {
                 fprintf(stderr, "[d3d9] DrawPrimitive: FFP pipeline unavailable (fvf=0x%x)\n", ctx->fvf);
-                RET(D3DERR_INVALIDCALL, 4);
+                FAIL_RET(D3DERR_INVALIDCALL, 4);
             }
         }
 
@@ -2221,7 +2728,8 @@ void dev9_DrawIndexedPrimitive(void) {
     d3d9_device_ctx_t *ctx = (d3d9_device_ctx_t *)OBJ_CTX(self);
     apply_render_state(ctx);
     apply_shader_resources(ctx);
-    if (dev9_draw_blocked(ctx)) RET(D3DERR_NOTAVAILABLE, 7);
+    if (dev9_draw_blocked(ctx)) FAIL_RET(D3DERR_NOTAVAILABLE, 7);
+    if (draw_shader_pair_invalid(ctx, "DrawIndexedPrimitive")) FAIL_RET(D3DERR_INVALIDCALL, 7);
 
     void *vb = NULL, *ib = NULL;
     uint32_t stride = 32;
@@ -2235,28 +2743,31 @@ void dev9_DrawIndexedPrimitive(void) {
         ibc = (d3d9_ib_ctx_t *)OBJ_CTX(ctx->indices);
         if (ibc) ib = ibc->gpu_buf;
     }
+    /* As in DrawPrimitive: the vertex descriptor is built during pipeline
+     * creation, so the bound stream-0 byte offset and stride must be current
+     * before create_pipeline()/ensure_ffp_pipeline() runs. */
+    if (!ctx->streams[0].stride && ctx->fvf) stride = fvf_stride(ctx->fvf);
+    push_stream0(ctx, stride);
 
     void *pipe = NULL;
     if (ctx->vertex_shader && ctx->pixel_shader) {
         d3d9_shader_ctx_t *vs = (d3d9_shader_ctx_t *)OBJ_CTX(ctx->vertex_shader);
         d3d9_shader_ctx_t *ps = (d3d9_shader_ctx_t *)OBJ_CTX(ctx->pixel_shader);
         if (vs && ps && vs->msl && ps->msl && hle_d3d9_gpu && hle_d3d9_gpu->create_pipeline) {
-            pipe = hle_d3d9_gpu->create_pipeline(vs->msl, ps->msl);
+            pipe = create_ps_pipeline(ctx, vs->msl, ps);
         }
         if (!pipe) {
             fprintf(stderr, "[d3d9] DrawIndexedPrimitive: shader pipeline unavailable\n");
-            RET(D3DERR_INVALIDCALL, 7);
+            FAIL_RET(D3DERR_INVALIDCALL, 7);
         }
     } else if (ctx->fvf) {
-        uint32_t ffp_stride = 0;
-        pipe = ensure_ffp_pipeline(ctx, &ffp_stride);
-        if (ffp_stride && !ctx->streams[0].stride) stride = ffp_stride;
+        pipe = ensure_ffp_pipeline(ctx, NULL);
         if (!pipe) {
             fprintf(stderr, "[d3d9] DrawIndexedPrimitive: FFP pipeline unavailable (fvf=0x%x)\n", ctx->fvf);
-            RET(D3DERR_INVALIDCALL, 7);
+            FAIL_RET(D3DERR_INVALIDCALL, 7);
         }
     }
-    if (!ib || !ibc) RET(D3DERR_INVALIDCALL, 7);
+    if (!ib || !ibc) FAIL_RET(D3DERR_INVALIDCALL, 7);
 
     uint32_t idx_fmt = ibc->desc.Format;
     uint32_t idx_stride = (idx_fmt == D3DFMT_INDEX32) ? D3D9_PRIM_IDX32 : D3D9_PRIM_IDX16;
@@ -2292,11 +2803,11 @@ void dev9_DrawIndexedPrimitive(void) {
             vsmaj < 3 || !inst_count || inst_stream == 0xFFFFFFFFu || !inst_vb) {
             fprintf(stderr, "[d3d9] DrawIndexedPrimitive: instancing needs vs_3_0, an instance stream, "
                             "an instance count and no TRIANGLEFAN\n");
-            RET(D3DERR_INVALIDCALL, 7);
+            FAIL_RET(D3DERR_INVALIDCALL, 7);
         }
         if (!hle_d3d9_gpu || !hle_d3d9_gpu->draw_indexed_instanced) {
             fprintf(stderr, "[d3d9] DrawIndexedPrimitive: backend has no instancing support\n");
-            RET(D3DERR_NOTAVAILABLE, 7);
+            FAIL_RET(D3DERR_NOTAVAILABLE, 7);
         }
         uint32_t index_count = (type == D3DPT_TRIANGLELIST) ? count * 3u :
                                (type == D3DPT_TRIANGLESTRIP) ? count + 2u : count;
@@ -2369,11 +2880,11 @@ void dev9_DrawPrimitiveUP(void) {
 
     apply_render_state(ctx);
     apply_shader_resources(ctx);
-    if (dev9_draw_blocked(ctx)) RET(D3DERR_NOTAVAILABLE, 5);
+    if (dev9_draw_blocked(ctx)) FAIL_RET(D3DERR_NOTAVAILABLE, 5);
     if (!prim_count || !stride || !data_ptr) RET(D3D_OK, 5);
 
     uint32_t vert_count = d3d9_prim_vertex_count(type, prim_count);
-    if (!vert_count) RET(D3DERR_INVALIDCALL, 5);
+    if (!vert_count) FAIL_RET(D3DERR_INVALIDCALL, 5);
 
     uint32_t data_size = vert_count * stride;
     const uint8_t *verts = (const uint8_t *)hle_ptr(data_ptr);
@@ -2381,18 +2892,21 @@ void dev9_DrawPrimitiveUP(void) {
     /* Create a temp GPU vertex buffer and upload the user-pointer data. */
     if (!hle_d3d9_gpu || !hle_d3d9_gpu->create_buffer || !hle_d3d9_gpu->upload_buffer) {
         fprintf(stderr, "[d3d9] DrawPrimitiveUP: GPU buffer API unavailable\n");
-        RET(D3DERR_NOTAVAILABLE, 5);
+        FAIL_RET(D3DERR_NOTAVAILABLE, 5);
     }
     void *gpu_vb = hle_d3d9_gpu->create_buffer(data_size, 0);
     if (!gpu_vb) {
         fprintf(stderr, "[d3d9] DrawPrimitiveUP: create_buffer failed\n");
-        RET(D3DERR_OUTOFVIDEOMEMORY, 5);
+        FAIL_RET(D3DERR_OUTOFVIDEOMEMORY, 5);
     }
     hle_d3d9_gpu->upload_buffer(gpu_vb, 0, verts, data_size);
 
-    /* Set up the pipeline (FFP or custom shader), same as DrawPrimitive. */
+    /* Set up the pipeline (FFP or custom shader), same as DrawPrimitive.
+     * DrawPrimitiveUP ignores SetStreamSource: its data starts at byte 0 of the
+     * temporary buffer. Publish that fact before the pipeline is created. */
     void *pipe = NULL;
     uint32_t draw_stride = stride;
+    hle_d3d9_metal_set_vertex_stream0(0, draw_stride);
     if (ctx->vertex_shader && ctx->pixel_shader) {
         d3d9_shader_ctx_t *vs = (d3d9_shader_ctx_t *)OBJ_CTX(ctx->vertex_shader);
         d3d9_shader_ctx_t *ps = (d3d9_shader_ctx_t *)OBJ_CTX(ctx->pixel_shader);
@@ -2402,16 +2916,28 @@ void dev9_DrawPrimitiveUP(void) {
         if (!pipe) {
             fprintf(stderr, "[d3d9] DrawPrimitiveUP: shader pipeline unavailable\n");
             hle_d3d9_gpu->destroy_buffer(gpu_vb);
-            RET(D3DERR_INVALIDCALL, 5);
+            FAIL_RET(D3DERR_INVALIDCALL, 5);
         }
-    } else if (ctx->fvf) {
+    } else {
+        /* Public D3D9 allows the fixed-function vertex format to come from a
+         * bound IDirect3DVertexDeclaration9 instead of SetFVF. DrawPrimitiveUP
+         * previously only looked at ctx->fvf: with a declaration and FVF 0 it
+         * drew with a NULL pipeline (dropped by the backend) yet returned OK. */
+        const D3DVERTEXELEMENT9 *decl_elems = NULL;
+        uint32_t decl_n = 0;
+        if (!ctx->fvf && ctx->vertex_decl) {
+            d3d9_decl_ctx_t *d = (d3d9_decl_ctx_t *)OBJ_CTX(ctx->vertex_decl);
+            if (d) { decl_elems = d->elements; decl_n = d->num_elements; }
+        }
         uint32_t ffp_stride = 0;
-        pipe = ensure_ffp_pipeline(ctx, &ffp_stride);
+        pipe = ensure_ffp_pipeline_ex(ctx, &ffp_stride, decl_elems, decl_n);
         if (ffp_stride && !draw_stride) draw_stride = ffp_stride;
         if (!pipe) {
-            fprintf(stderr, "[d3d9] DrawPrimitiveUP: FFP pipeline unavailable (fvf=0x%x)\n", ctx->fvf);
+            fprintf(stderr, "[d3d9] DrawPrimitiveUP: no fixed-function pipeline "
+                    "(fvf=0x%x, decl=0x%x, elements=%u); unsupported vertex format\n",
+                    ctx->fvf, ctx->vertex_decl, decl_n);
             hle_d3d9_gpu->destroy_buffer(gpu_vb);
-            RET(D3DERR_INVALIDCALL, 5);
+            FAIL_RET(D3DERR_INVALIDCALL, 5);
         }
     }
 
@@ -2509,12 +3035,12 @@ void dev9_ProcessVertices(void) {
 
     if (ctx->vertex_shader) {
         fprintf(stderr, "[d3d9] ProcessVertices: a bound vertex shader is not emulated\n");
-        RET(D3DERR_NOTAVAILABLE, 7);
+        FAIL_RET(D3DERR_NOTAVAILABLE, 7);
     }
-    if (!ctx->streams[0].vb || !pDest) RET(D3DERR_INVALIDCALL, 7);
+    if (!ctx->streams[0].vb || !pDest) FAIL_RET(D3DERR_INVALIDCALL, 7);
     d3d9_vb_ctx_t *svb = (d3d9_vb_ctx_t *)OBJ_CTX(ctx->streams[0].vb);
     d3d9_vb_ctx_t *dvb = (d3d9_vb_ctx_t *)OBJ_CTX(pDest);
-    if (!svb || !dvb || !svb->data || !dvb->data) RET(D3DERR_INVALIDCALL, 7);
+    if (!svb || !dvb || !svb->data || !dvb->data) FAIL_RET(D3DERR_INVALIDCALL, 7);
 
     if (ctx->vertex_decl) {
         d3d9_decl_ctx_t *dc = (d3d9_decl_ctx_t *)OBJ_CTX(ctx->vertex_decl);
@@ -2528,17 +3054,17 @@ void dev9_ProcessVertices(void) {
     } else {
         dstride = pv_fvf_layout(dvb->desc.FVF, de, &dn);
     }
-    if (!sstride || !dstride) RET(D3DERR_INVALIDCALL, 7);
-    if (ctx->streams[0].stride && ctx->streams[0].stride < sstride) RET(D3DERR_INVALIDCALL, 7);
+    if (!sstride || !dstride) FAIL_RET(D3DERR_INVALIDCALL, 7);
+    if (ctx->streams[0].stride && ctx->streams[0].stride < sstride) FAIL_RET(D3DERR_INVALIDCALL, 7);
     uint32_t step = ctx->streams[0].stride ? ctx->streams[0].stride : sstride;
     if (count == 0) RET(D3D_OK, 7);
     if ((uint64_t)ctx->streams[0].offset + (uint64_t)(src_start + count) * step > svb->desc.Size ||
-        (uint64_t)(dst_index + count) * dstride > dvb->desc.Size) RET(D3DERR_INVALIDCALL, 7);
+        (uint64_t)(dst_index + count) * dstride > dvb->desc.Size) FAIL_RET(D3DERR_INVALIDCALL, 7);
 
     const D3DVERTEXELEMENT9 *sp = NULL;
     for (uint32_t i = 0; i < sn; i++)
         if ((se[i].Usage == D3DDECLUSAGE_POSITION || se[i].Usage == D3DDECLUSAGE_POSITIONT) && se[i].UsageIndex == 0) { sp = &se[i]; break; }
-    if (!sp || (sp->Type != D3DDECLTYPE_FLOAT3 && sp->Type != D3DDECLTYPE_FLOAT4)) RET(D3DERR_INVALIDCALL, 7);
+    if (!sp || (sp->Type != D3DDECLTYPE_FLOAT3 && sp->Type != D3DDECLTYPE_FLOAT4)) FAIL_RET(D3DERR_INVALIDCALL, 7);
 
     /* M = World * View * Projection (row vectors, as in D3D). */
     const D3DMATRIX *W = &ctx->transforms[256], *V = &ctx->transforms[2], *P = &ctx->transforms[3];
@@ -2627,7 +3153,7 @@ void dev9_SetVertexDeclaration(void) {
 void dev9_GetVertexDeclaration(void) {
     uint32_t self = A32(0);
     uint32_t ppDecl = A32(1);
-    if (!ppDecl) RET(D3DERR_INVALIDCALL, 2);
+    if (!ppDecl) FAIL_RET(D3DERR_INVALIDCALL, 2);
     d3d9_device_ctx_t *ctx = (d3d9_device_ctx_t *)OBJ_CTX(self);
     MEM32(ppDecl) = ctx->vertex_decl;
     if (ctx->vertex_decl) MEM32(ctx->vertex_decl + 4)++;
@@ -2646,7 +3172,7 @@ void dev9_SetFVF(void) {
 void dev9_GetFVF(void) {
     uint32_t self = A32(0);
     uint32_t pFvf = A32(1);
-    if (!pFvf) RET(D3DERR_INVALIDCALL, 2);
+    if (!pFvf) FAIL_RET(D3DERR_INVALIDCALL, 2);
     d3d9_device_ctx_t *ctx = (d3d9_device_ctx_t *)OBJ_CTX(self);
     MEM32(pFvf) = ctx->fvf;
     RET(D3D_OK, 2);
@@ -2666,7 +3192,7 @@ void dev9_SetVertexShader(void) {
 void dev9_GetVertexShader(void) {
     uint32_t self = A32(0);
     uint32_t ppShader = A32(1);
-    if (!ppShader) RET(D3DERR_INVALIDCALL, 2);
+    if (!ppShader) FAIL_RET(D3DERR_INVALIDCALL, 2);
     d3d9_device_ctx_t *ctx = (d3d9_device_ctx_t *)OBJ_CTX(self);
     MEM32(ppShader) = ctx->vertex_shader;
     if (ctx->vertex_shader) MEM32(ctx->vertex_shader + 4)++;
@@ -2678,7 +3204,7 @@ void dev9_SetVertexShaderConstantF(void) {
     uint32_t start = A32(1);
     uint32_t pData = A32(2);
     uint32_t count = A32(3);
-    if (!pData) RET(D3DERR_INVALIDCALL, 4);
+    if (!pData) FAIL_RET(D3DERR_INVALIDCALL, 4);
     d3d9_device_ctx_t *ctx = (d3d9_device_ctx_t *)OBJ_CTX(self);
     if (start < MAX_VS_CONST_F) {
         uint32_t n = count;
@@ -2694,7 +3220,7 @@ void dev9_GetVertexShaderConstantF(void) {
     uint32_t start = A32(1);
     uint32_t pData = A32(2);
     uint32_t count = A32(3);
-    if (!pData) RET(D3DERR_INVALIDCALL, 4);
+    if (!pData) FAIL_RET(D3DERR_INVALIDCALL, 4);
     d3d9_device_ctx_t *ctx = (d3d9_device_ctx_t *)OBJ_CTX(self);
     if (start < MAX_VS_CONST_F) {
         uint32_t n = count;
@@ -2706,8 +3232,8 @@ void dev9_GetVertexShaderConstantF(void) {
 
 void dev9_SetVertexShaderConstantI(void) {
     uint32_t self = A32(0), start = A32(1), pData = A32(2), count = A32(3);
-    if (!pData) RET(D3DERR_INVALIDCALL, 4);
-    if (start >= D3D9_MAX_VS_CONST_I) RET(D3DERR_INVALIDCALL, 4);
+    if (!pData) FAIL_RET(D3DERR_INVALIDCALL, 4);
+    if (start >= D3D9_MAX_VS_CONST_I) FAIL_RET(D3DERR_INVALIDCALL, 4);
     uint32_t n = count;
     if (n > D3D9_MAX_VS_CONST_I - start) n = D3D9_MAX_VS_CONST_I - start;
     memcpy(&((d3d9_device_ctx_t *)OBJ_CTX(self))->vs_const_i[start], hle_ptr(pData), n * 16);
@@ -2716,8 +3242,8 @@ void dev9_SetVertexShaderConstantI(void) {
 }
 void dev9_GetVertexShaderConstantI(void) {
     uint32_t self = A32(0), start = A32(1), pData = A32(2), count = A32(3);
-    if (!pData) RET(D3DERR_INVALIDCALL, 4);
-    if (start >= D3D9_MAX_VS_CONST_I) RET(D3DERR_INVALIDCALL, 4);
+    if (!pData) FAIL_RET(D3DERR_INVALIDCALL, 4);
+    if (start >= D3D9_MAX_VS_CONST_I) FAIL_RET(D3DERR_INVALIDCALL, 4);
     uint32_t n = count;
     if (n > D3D9_MAX_VS_CONST_I - start) n = D3D9_MAX_VS_CONST_I - start;
     memcpy(hle_ptr(pData), &((d3d9_device_ctx_t *)OBJ_CTX(self))->vs_const_i[start], n * 16);
@@ -2725,8 +3251,8 @@ void dev9_GetVertexShaderConstantI(void) {
 }
 void dev9_SetVertexShaderConstantB(void) {
     uint32_t self = A32(0), start = A32(1), pData = A32(2), count = A32(3);
-    if (!pData) RET(D3DERR_INVALIDCALL, 4);
-    if (start >= D3D9_MAX_VS_CONST_B) RET(D3DERR_INVALIDCALL, 4);
+    if (!pData) FAIL_RET(D3DERR_INVALIDCALL, 4);
+    if (start >= D3D9_MAX_VS_CONST_B) FAIL_RET(D3DERR_INVALIDCALL, 4);
     uint32_t n = count;
     if (n > D3D9_MAX_VS_CONST_B - start) n = D3D9_MAX_VS_CONST_B - start;
     memcpy(&((d3d9_device_ctx_t *)OBJ_CTX(self))->vs_const_b[start], hle_ptr(pData), n * 4);
@@ -2735,8 +3261,8 @@ void dev9_SetVertexShaderConstantB(void) {
 }
 void dev9_GetVertexShaderConstantB(void) {
     uint32_t self = A32(0), start = A32(1), pData = A32(2), count = A32(3);
-    if (!pData) RET(D3DERR_INVALIDCALL, 4);
-    if (start >= D3D9_MAX_VS_CONST_B) RET(D3DERR_INVALIDCALL, 4);
+    if (!pData) FAIL_RET(D3DERR_INVALIDCALL, 4);
+    if (start >= D3D9_MAX_VS_CONST_B) FAIL_RET(D3DERR_INVALIDCALL, 4);
     uint32_t n = count;
     if (n > D3D9_MAX_VS_CONST_B - start) n = D3D9_MAX_VS_CONST_B - start;
     memcpy(hle_ptr(pData), &((d3d9_device_ctx_t *)OBJ_CTX(self))->vs_const_b[start], n * 4);
@@ -2751,7 +3277,14 @@ void dev9_SetStreamSource(void) {
     uint32_t stride = A32(4);
     d3d9_device_ctx_t *ctx = (d3d9_device_ctx_t *)OBJ_CTX(self);
     if (stream < MAX_STREAMS) {
-        ctx->streams[stream].vb = pData;
+        if (offset != 0) {
+        }
+        if (ctx->streams[stream].vb != pData) {
+            bind_ref(pData);
+            uint32_t old = ctx->streams[stream].vb;
+            ctx->streams[stream].vb = pData;
+            bind_unref(old);
+        }
         ctx->streams[stream].offset = offset;
         ctx->streams[stream].stride = stride;
         sb9_mark(ctx, SBK_STREAM, stream, 1);
@@ -2788,7 +3321,7 @@ void dev9_SetStreamSourceFreq(void) {
     d3d9_device_ctx_t *ctx = (d3d9_device_ctx_t *)OBJ_CTX(self);
     if (!ctx || stream >= MAX_STREAMS) {
         fprintf(stderr, "[d3d9] SetStreamSourceFreq: invalid stream %u\n", stream);
-        RET(D3DERR_INVALIDCALL, 3);
+        FAIL_RET(D3DERR_INVALIDCALL, 3);
     }
     uint32_t kind = setting & 0xC0000000u;
     uint32_t low  = setting & D3DSTREAMSOURCE_MASK;
@@ -2797,18 +3330,18 @@ void dev9_SetStreamSourceFreq(void) {
         if (stream != 0 || low == 0) {
             fprintf(stderr, "[d3d9] SetStreamSourceFreq: INDEXEDDATA requires stream 0 and count>0 (%u, %u)\n",
                     stream, low);
-            RET(D3DERR_INVALIDCALL, 3);
+            FAIL_RET(D3DERR_INVALIDCALL, 3);
         }
     } else if (kind == D3DSTREAMSOURCE_INSTANCEDATA) {
         /* Instance data lives in a stream > 0 with a divisor of 1. */
         if (stream == 0 || low != 1) {
             fprintf(stderr, "[d3d9] SetStreamSourceFreq: INSTANCEDATA requires stream>0 and divisor 1 (%u, %u)\n",
                     stream, low);
-            RET(D3DERR_INVALIDCALL, 3);
+            FAIL_RET(D3DERR_INVALIDCALL, 3);
         }
     } else if (kind != 0) {
         fprintf(stderr, "[d3d9] SetStreamSourceFreq: reserved frequency bits set (0x%x)\n", setting);
-        RET(D3DERR_INVALIDCALL, 3);
+        FAIL_RET(D3DERR_INVALIDCALL, 3);
     }
     ctx->streams[stream].freq = setting;
     sb9_mark(ctx, SBK_FREQ, stream, 1);
@@ -2828,7 +3361,12 @@ void dev9_SetIndices(void) {
     uint32_t self = A32(0);
     uint32_t pIndices = A32(1);
     d3d9_device_ctx_t *ctx = (d3d9_device_ctx_t *)OBJ_CTX(self);
-    ctx->indices = pIndices;
+    if (ctx->indices != pIndices) {
+        bind_ref(pIndices);
+        uint32_t old = ctx->indices;
+        ctx->indices = pIndices;
+        bind_unref(old);
+    }
     sb9_mark(ctx, SBK_INDICES, 0, 1);
     RET(D3D_OK, 2);
 }
@@ -2836,7 +3374,7 @@ void dev9_SetIndices(void) {
 void dev9_GetIndices(void) {
     uint32_t self = A32(0);
     uint32_t ppIndices = A32(1);
-    if (!ppIndices) RET(D3DERR_INVALIDCALL, 2);
+    if (!ppIndices) FAIL_RET(D3DERR_INVALIDCALL, 2);
     d3d9_device_ctx_t *ctx = (d3d9_device_ctx_t *)OBJ_CTX(self);
     MEM32(ppIndices) = ctx->indices;
     if (ctx->indices) MEM32(ctx->indices + 4)++;
@@ -2857,7 +3395,7 @@ void dev9_SetPixelShader(void) {
 void dev9_GetPixelShader(void) {
     uint32_t self = A32(0);
     uint32_t ppShader = A32(1);
-    if (!ppShader) RET(D3DERR_INVALIDCALL, 2);
+    if (!ppShader) FAIL_RET(D3DERR_INVALIDCALL, 2);
     d3d9_device_ctx_t *ctx = (d3d9_device_ctx_t *)OBJ_CTX(self);
     MEM32(ppShader) = ctx->pixel_shader;
     if (ctx->pixel_shader) MEM32(ctx->pixel_shader + 4)++;
@@ -2869,7 +3407,7 @@ void dev9_SetPixelShaderConstantF(void) {
     uint32_t start = A32(1);
     uint32_t pData = A32(2);
     uint32_t count = A32(3);
-    if (!pData) RET(D3DERR_INVALIDCALL, 4);
+    if (!pData) FAIL_RET(D3DERR_INVALIDCALL, 4);
     d3d9_device_ctx_t *ctx = (d3d9_device_ctx_t *)OBJ_CTX(self);
     if (start < MAX_PS_CONST_F) {
         uint32_t n = count;
@@ -2885,7 +3423,7 @@ void dev9_GetPixelShaderConstantF(void) {
     uint32_t start = A32(1);
     uint32_t pData = A32(2);
     uint32_t count = A32(3);
-    if (!pData) RET(D3DERR_INVALIDCALL, 4);
+    if (!pData) FAIL_RET(D3DERR_INVALIDCALL, 4);
     d3d9_device_ctx_t *ctx = (d3d9_device_ctx_t *)OBJ_CTX(self);
     if (start < MAX_PS_CONST_F) {
         uint32_t n = count;
@@ -2897,8 +3435,8 @@ void dev9_GetPixelShaderConstantF(void) {
 
 void dev9_SetPixelShaderConstantI(void) {
     uint32_t self = A32(0), start = A32(1), pData = A32(2), count = A32(3);
-    if (!pData) RET(D3DERR_INVALIDCALL, 4);
-    if (start >= D3D9_MAX_PS_CONST_I) RET(D3DERR_INVALIDCALL, 4);
+    if (!pData) FAIL_RET(D3DERR_INVALIDCALL, 4);
+    if (start >= D3D9_MAX_PS_CONST_I) FAIL_RET(D3DERR_INVALIDCALL, 4);
     uint32_t n = count;
     if (n > D3D9_MAX_PS_CONST_I - start) n = D3D9_MAX_PS_CONST_I - start;
     memcpy(&((d3d9_device_ctx_t *)OBJ_CTX(self))->ps_const_i[start], hle_ptr(pData), n * 16);
@@ -2907,8 +3445,8 @@ void dev9_SetPixelShaderConstantI(void) {
 }
 void dev9_GetPixelShaderConstantI(void) {
     uint32_t self = A32(0), start = A32(1), pData = A32(2), count = A32(3);
-    if (!pData) RET(D3DERR_INVALIDCALL, 4);
-    if (start >= D3D9_MAX_PS_CONST_I) RET(D3DERR_INVALIDCALL, 4);
+    if (!pData) FAIL_RET(D3DERR_INVALIDCALL, 4);
+    if (start >= D3D9_MAX_PS_CONST_I) FAIL_RET(D3DERR_INVALIDCALL, 4);
     uint32_t n = count;
     if (n > D3D9_MAX_PS_CONST_I - start) n = D3D9_MAX_PS_CONST_I - start;
     memcpy(hle_ptr(pData), &((d3d9_device_ctx_t *)OBJ_CTX(self))->ps_const_i[start], n * 16);
@@ -2916,8 +3454,8 @@ void dev9_GetPixelShaderConstantI(void) {
 }
 void dev9_SetPixelShaderConstantB(void) {
     uint32_t self = A32(0), start = A32(1), pData = A32(2), count = A32(3);
-    if (!pData) RET(D3DERR_INVALIDCALL, 4);
-    if (start >= D3D9_MAX_PS_CONST_B) RET(D3DERR_INVALIDCALL, 4);
+    if (!pData) FAIL_RET(D3DERR_INVALIDCALL, 4);
+    if (start >= D3D9_MAX_PS_CONST_B) FAIL_RET(D3DERR_INVALIDCALL, 4);
     uint32_t n = count;
     if (n > D3D9_MAX_PS_CONST_B - start) n = D3D9_MAX_PS_CONST_B - start;
     memcpy(&((d3d9_device_ctx_t *)OBJ_CTX(self))->ps_const_b[start], hle_ptr(pData), n * 4);
@@ -2926,8 +3464,8 @@ void dev9_SetPixelShaderConstantB(void) {
 }
 void dev9_GetPixelShaderConstantB(void) {
     uint32_t self = A32(0), start = A32(1), pData = A32(2), count = A32(3);
-    if (!pData) RET(D3DERR_INVALIDCALL, 4);
-    if (start >= D3D9_MAX_PS_CONST_B) RET(D3DERR_INVALIDCALL, 4);
+    if (!pData) FAIL_RET(D3DERR_INVALIDCALL, 4);
+    if (start >= D3D9_MAX_PS_CONST_B) FAIL_RET(D3DERR_INVALIDCALL, 4);
     uint32_t n = count;
     if (n > D3D9_MAX_PS_CONST_B - start) n = D3D9_MAX_PS_CONST_B - start;
     memcpy(hle_ptr(pData), &((d3d9_device_ctx_t *)OBJ_CTX(self))->ps_const_b[start], n * 4);
@@ -2935,11 +3473,11 @@ void dev9_GetPixelShaderConstantB(void) {
 }
 void dev9_DrawRectPatch(void) {
     fprintf(stderr, "[d3d9] IDirect3DDevice9::DrawRectPatch: not implemented\n");
-    RET(D3DERR_NOTAVAILABLE, 4);
+    FAIL_RET(D3DERR_NOTAVAILABLE, 4);
 }
 void dev9_DrawTriPatch(void) {
     fprintf(stderr, "[d3d9] IDirect3DDevice9::DrawTriPatch: not implemented\n");
-    RET(D3DERR_NOTAVAILABLE, 4);
+    FAIL_RET(D3DERR_NOTAVAILABLE, 4);
 }
 void dev9_DeletePatch(void) {
     /* Public D3D9 docs: DeletePatch frees a high-order patch previously
@@ -2949,3 +3487,18 @@ void dev9_DeletePatch(void) {
     RET(D3D_OK, 2);
 }
 void dev9_CreateQuery(void);
+
+void hle_d3d9_fail_log(const char *fn, const char *file, int line, uint32_t code) {
+    static struct { const char *file; int line; unsigned n; } seen[256];
+    static pthread_mutex_t mx = PTHREAD_MUTEX_INITIALIZER;
+    const char *base = strrchr(file, '/');
+    base = base ? base + 1 : file;
+    pthread_mutex_lock(&mx);
+    int i = 0;
+    while (i < 256 && seen[i].line && !(seen[i].line == line && seen[i].file == file)) i++;
+    unsigned n = 1;
+    if (i < 256) { seen[i].file = file; seen[i].line = line; n = ++seen[i].n; }
+    pthread_mutex_unlock(&mx);
+    if (n <= 4 || (n & (n - 1)) == 0)
+        fprintf(stderr, "[d3d9] ERROR %s refused at %s:%d -> 0x%08X (%u so far)\n", fn, base, line, code, n);
+}

@@ -178,7 +178,7 @@ void s_D3DXCreatePolygon(void) {
     if (ppAdj) MEM32(ppAdj) = 0;
     if (!ppMesh || sides < 3 || length <= 0.0f) {
         fprintf(stderr, "[d3dx9_meshtools] D3DXCreatePolygon invalid args\n");
-        RET(D3DERR_INVALIDCALL_, 5);
+        FAIL_RET(D3DERR_INVALIDCALL_, 5);
     }
     /* triangle fan: sides triangles, sides+1 vertices (center + ring) */
     uint32_t nfaces = sides, nverts = sides + 1;
@@ -220,14 +220,14 @@ void s_D3DXCreatePolygon(void) {
  * if NULL, compute from geometry. */
 void s_D3DXComputeNormals(void) {
     uint32_t mesh = A32(0), padj = A32(1);
-    if (!mesh) { RET(D3DERR_INVALIDCALL_, 2); }
+    if (!mesh) { FAIL_RET(D3DERR_INVALIDCALL_, 2); }
     uint32_t nf = call1("ID3DXMesh::GetNumFaces", mesh);
     uint32_t nv = call1("ID3DXMesh::GetNumVertices", mesh);
     uint32_t stride = call1("ID3DXMesh::GetNumBytesPerVertex", mesh);
     uint32_t posOff = 0, normOff = 0;
     if (!find_decl_elem(mesh, 0 /*POSITION*/, 0, &posOff) || !find_decl_elem(mesh, 3 /*NORMAL*/, 0, &normOff)) {
         fprintf(stderr, "[d3dx9_meshtools] D3DXComputeNormals: mesh lacks POSITION/NORMAL\n");
-        RET(D3DERR_INVALIDCALL_, 2);
+        FAIL_RET(D3DERR_INVALIDCALL_, 2);
     }
     uint8_t *vb = NULL, *ib = NULL; int is32 = 0;
     if (!lock_vb(mesh, &vb) || !lock_ib(mesh, &ib, &is32)) { RET(E_FAIL_, 2); }
@@ -278,13 +278,13 @@ void s_D3DXIntersect(void) {
     if (pDist) *(float*)hle_ptr(pDist) = 0.0f;
     if (ppAll) MEM32(ppAll) = 0;
     if (pCount) MEM32(pCount) = 0;
-    if (!mesh || !pr || !pd) { RET(D3DERR_INVALIDCALL_, 10); }
+    if (!mesh || !pr || !pd) { FAIL_RET(D3DERR_INVALIDCALL_, 10); }
     vec3 ro = *(vec3*)hle_ptr(pr), rd = *(vec3*)hle_ptr(pd);
     uint32_t nf = call1("ID3DXMesh::GetNumFaces", mesh);
     uint32_t nv = call1("ID3DXMesh::GetNumVertices", mesh);
     uint32_t stride = call1("ID3DXMesh::GetNumBytesPerVertex", mesh);
     uint32_t posOff = 0;
-    if (!find_decl_elem(mesh, 0, 0, &posOff)) { RET(D3DERR_INVALIDCALL_, 10); }
+    if (!find_decl_elem(mesh, 0, 0, &posOff)) { FAIL_RET(D3DERR_INVALIDCALL_, 10); }
     uint8_t *vb=NULL,*ib=NULL; int is32=0;
     if (!lock_vb(mesh,&vb) || !lock_ib(mesh,&ib,&is32)) { RET(E_FAIL_, 10); }
     typedef struct { uint32_t face; float u,v,dist; } hit_t;
@@ -349,7 +349,7 @@ void s_D3DXIntersect(void) {
 void s_D3DXOptimizeFaces(void) {
     uint32_t pIdx=A32(0), faceCount=A32(1), vertCount=A32(2), is32=A32(3), pRemap=A32(4);
     (void)pIdx; (void)vertCount; (void)is32;
-    if (!pRemap) { RET(D3DERR_INVALIDCALL_, 5); }
+    if (!pRemap) { FAIL_RET(D3DERR_INVALIDCALL_, 5); }
     uint32_t *remap = (uint32_t*)hle_ptr(pRemap);
     for (uint32_t i=0; i<faceCount; i++) remap[i] = i;
     RET(D3D_OK_, 5);
@@ -361,7 +361,7 @@ void s_D3DXOptimizeFaces(void) {
 void s_D3DXOptimizeVertices(void) {
     uint32_t pIdx=A32(0), faceCount=A32(1), vertCount=A32(2), is32=A32(3), pRemap=A32(4);
     (void)pIdx; (void)faceCount; (void)is32;
-    if (!pRemap) { RET(D3DERR_INVALIDCALL_, 5); }
+    if (!pRemap) { FAIL_RET(D3DERR_INVALIDCALL_, 5); }
     uint32_t *remap = (uint32_t*)hle_ptr(pRemap);
     for (uint32_t i=0; i<vertCount; i++) remap[i] = i;
     RET(D3D_OK_, 5);
@@ -372,12 +372,12 @@ void s_D3DXOptimizeVertices(void) {
  * Welds vertices whose attributes are within epsilon. Modifies mesh in place. */
 void s_D3DXWeldVertices(void) {
     uint32_t mesh=A32(0), flags=A32(1), pEps=A32(2), pAdjIn=A32(3), pAdjOut=A32(4), pFaceRemap=A32(5), ppVertRemap=A32(6);
-    if (!mesh) { RET(D3DERR_INVALIDCALL_, 7); }
+    if (!mesh) { FAIL_RET(D3DERR_INVALIDCALL_, 7); }
     uint32_t nf = call1("ID3DXMesh::GetNumFaces", mesh);
     uint32_t nv = call1("ID3DXMesh::GetNumVertices", mesh);
     uint32_t stride = call1("ID3DXMesh::GetNumBytesPerVertex", mesh);
     uint32_t posOff=0;
-    if (!find_decl_elem(mesh, 0, 0, &posOff)) { RET(D3DERR_INVALIDCALL_, 7); }
+    if (!find_decl_elem(mesh, 0, 0, &posOff)) { FAIL_RET(D3DERR_INVALIDCALL_, 7); }
     float epsPos = 1e-6f;
     if (pEps) {
         /* D3DXWELDEPSILONS: Position, BlendWeights, Normals, PSize, Specular, Diffuse, Texcoords[8], Tangent, Binormal, TessFactor */

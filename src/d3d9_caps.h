@@ -31,6 +31,60 @@
  * CALIBRATE transfers the ramp unchanged without hardware calibration. */
 #define D3D9_CAPS2_FULLSCREENGAMMA           0x00020000u /* D3DCAPS2_FULLSCREENGAMMA */
 
+/* D3DUSAGE_QUERY_* bits from the public d3d9.h. They are queried at device
+ * start and must not be confused with creation usages: answering D3D_OK for
+ * an unimplemented capability is a false OK. */
+#define D3DUSAGE_QUERY_SRGBREAD              0x00010000u
+#define D3DUSAGE_QUERY_FILTER                0x00020000u
+#define D3DUSAGE_QUERY_SRGBWRITE             0x00040000u
+#define D3DUSAGE_QUERY_POSTPIXELSHADER_BLENDING 0x00080000u
+#define D3DUSAGE_QUERY_VERTEXTEXTURE         0x00100000u
+#define D3DUSAGE_QUERY_WRAPALL               0x00800000u
+
+/* D3DSTENCILCAPS_* from the public d3d9types.h. Only operations the Metal
+ * backend really applies are advertised. */
+#define D3D9_CAPS_STENCIL_KEEP               0x00000001u
+#define D3D9_CAPS_STENCIL_ZERO               0x00000002u
+#define D3D9_CAPS_STENCIL_REPLACE            0x00000004u
+#define D3D9_CAPS_STENCIL_INCRSAT            0x00000008u
+#define D3D9_CAPS_STENCIL_DECRSAT            0x00000010u
+#define D3D9_CAPS_STENCIL_INVERT             0x00000020u
+#define D3D9_CAPS_STENCIL_INCR               0x00000040u
+#define D3D9_CAPS_STENCIL_DECR               0x00000080u
+#define D3D9_CAPS_STENCIL_TWOSIDED           0x00000100u
+#define D3D9_CAPS_STENCIL_ALL (D3D9_CAPS_STENCIL_KEEP | D3D9_CAPS_STENCIL_ZERO | \
+    D3D9_CAPS_STENCIL_REPLACE | D3D9_CAPS_STENCIL_INCRSAT | D3D9_CAPS_STENCIL_DECRSAT | \
+    D3D9_CAPS_STENCIL_INVERT | D3D9_CAPS_STENCIL_INCR | D3D9_CAPS_STENCIL_DECR | \
+    D3D9_CAPS_STENCIL_TWOSIDED)
+
+/* Which real Metal depth attachment a D3DFMT maps to. The kinds are backend
+ * independent tags; d3d9_metal.m translates them to MTLPixelFormat.
+ *
+ * Public sources: Microsoft D3D9 "Depth-Stencil Formats" and the MTLPixelFormat
+ * reference (Apple). A runtime probe on the build machine (Apple M1 Max) showed
+ * Depth16Unorm, Depth32Float and Depth32Float_Stencil8 are creatable and usable
+ * as render-pass attachments; Depth24Unorm_Stencil8 (255) is rejected by the
+ * Metal device there, so D24S8/D24FS8 are mapped to the float+stencil format
+ * instead of claiming an attachment that cannot be created. D15S1 and D24X4S4
+ * have no honest mapping (Metal stencil is 8 bit) and stay NOTAVAILABLE. */
+typedef enum {
+    D3D9_DEPTH_NONE = 0,
+    D3D9_DEPTH_D16,        /* MTLPixelFormatDepth16Unorm          */
+    D3D9_DEPTH_D32F,       /* MTLPixelFormatDepth32Float          */
+    D3D9_DEPTH_D32F_S8     /* MTLPixelFormatDepth32Float_Stencil8 */
+} d3d9_depth_kind_t;
+
+typedef struct {
+    uint32_t          d3dfmt;
+    d3d9_depth_kind_t kind;
+    uint8_t           stencil_bits;  /* 0 or 8 */
+    uint8_t           texture_ok;    /* depth-stencil texture really created */
+} d3d9_depth_format_t;
+
+const d3d9_depth_format_t *d3d9_depth_format_lookup(uint32_t d3dfmt);
+/* 1 when the format is the Depth32Float attachment (also used for MSAA). */
+int d3d9_depth_format_is_float32(uint32_t d3dfmt);
+
 /* An adapter mode list independent of any single title: standard desktop
  * resolutions plus refresh rate 60 Hz. */
 typedef struct {
@@ -48,8 +102,11 @@ typedef struct {
  * | everything else: not available  | d3d9_format_is_supported() returns 0             |
  * | MSAA_NONE only                  | d3d9_metal.m: render pass has no sample count    |
  * | one render target (index 0)     | dev9_SetRenderTarget handles only index 0        |
- * | depth 32F, no stencil           | d3d9_metal.m init_device: Depth32Float           |
- * | D32F_LOCKABLE is the only depth/stencil format match (no stencil ops) | d3d9_metal.m ds_desc: MTLPixelFormatDepth32Float, StencilCaps == 0 |
+ * | D16/D24X8/D32/D32F_LOCKABLE depth | d3d9_caps.c d3d9_depth_format_lookup(): Depth16Unorm / Depth32Float |
+ * | D24S8 + D24FS8 depth+stencil    | d3d9_caps.c lookup(): Depth32Float_Stencil8, 8-bit stencil attachment |
+ * | D15S1/D24X4S4 NOTAVAILABLE      | no matching Metal stencil width (8 bit only)      |
+ * | StencilCaps = KEEP..DECR|TWOSIDED | d3d9_metal.m set_stencil_state() + MTLDepthStencilState |
+ * | CheckDepthStencilMatch == CheckDeviceFormat(DEPTHSTENCIL) | d3d9_caps.c single table |
  * | 2D texture + 2D render target   | d3d9_metal.m create_texture / create_render_target|
  * | arbitrary W/H, not square/POW2 only | d3d9_metal.m create_texture(width, height), NPOT allowed with clamp |
  * | cube texture layout supported   | d3d9_metal.m create_texture(is_cube != 0)        |

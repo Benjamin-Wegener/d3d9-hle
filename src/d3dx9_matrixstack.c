@@ -1,4 +1,5 @@
 #include <stdio.h>
+#include "d3d9_hle.h"
 #include <stdlib.h>
 #include <string.h>
 #include <math.h>
@@ -21,7 +22,7 @@ void ms_QueryInterface(void) {
     /* (this, riid, ppv) - 3 args. Must not call hle_com_AddRef() because it
      * does its own RET, which would double-RET and corrupt the guest stack. */
     uint32_t self=A32(0), ppv=A32(2); (void)A32(1);
-    if (!ppv) { RET(D3DERR_INVALIDCALL,3); return; }
+    if (!ppv) { FAIL_RET(D3DERR_INVALIDCALL,3); return; }
     MEM32(ppv) = self;
     MEM32(self + 4)++;
     RET(D3D_OK, 3);
@@ -42,7 +43,7 @@ void ms_Push(void) {
         int newcap = s->capacity * 2;
         if (newcap < s->capacity + 1) newcap = s->capacity + 1;
         uint32_t newva = hle_va(hle_alloc((uint32_t)newcap * sizeof(d3dx9_matrix)));
-        if (!newva) { RET(D3DERR_OUTOFVIDEOMEMORY, 1); return; }
+        if (!newva) { FAIL_RET(D3DERR_OUTOFVIDEOMEMORY, 1); return; }
         memcpy(hle_ptr(newva), hle_ptr(s->mats), (size_t)s->count * sizeof(d3dx9_matrix));
         hle_free(hle_ptr(s->mats));
         s->mats = newva;
@@ -253,7 +254,7 @@ void s_D3DXCreateMatrixStack(void) {
     uint32_t flags = A32(0);
     uint32_t pp = A32(1);
     (void)flags;
-    if (!pp) { RET(D3DERR_INVALIDCALL, 2); return; }
+    if (!pp) { FAIL_RET(D3DERR_INVALIDCALL, 2); return; }
     if (!g_vt_ms) g_vt_ms = hle_com_vtable(ms_methods);
     uint32_t obj = hle_com_new(g_vt_ms, 8 + sizeof(ms_state_t));
     ms_state_t *s = MS(obj);
@@ -261,7 +262,7 @@ void s_D3DXCreateMatrixStack(void) {
     s->capacity = 32;
     s->count = 1;
     s->mats = hle_va(hle_alloc(s->capacity * sizeof(d3dx9_matrix)));
-    if (!s->mats) { hle_com_free(obj); RET(D3DERR_OUTOFVIDEOMEMORY, 2); return; }
+    if (!s->mats) { hle_com_free(obj); FAIL_RET(D3DERR_OUTOFVIDEOMEMORY, 2); return; }
     d3dx9_matrix_identity((d3dx9_matrix *)hle_ptr(s->mats));
     MEM32(pp) = obj;
     RET(D3D_OK, 2);

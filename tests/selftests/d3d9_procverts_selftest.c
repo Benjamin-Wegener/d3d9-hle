@@ -89,7 +89,8 @@ static void mock_set_sampler(uint32_t stage, void *tex) {
 }
 static void mock_set_rs(uint32_t blend, uint32_t src, uint32_t dst, uint32_t ze,
                         uint32_t zw, uint32_t zf, uint32_t cm, uint32_t sc,
-                        const int32_t rect[4]) {
+                        const int32_t rect[4], uint32_t cwm) {
+    (void)cwm;
     (void)ze; (void)zw; (void)zf; (void)cm; (void)rect;
     g_rs_pushes++; g_blend = blend; g_src = src; g_dst = dst; g_scissor_en = sc;
 }

@@ -44,9 +44,12 @@ static void effect_tests(uint32_t pool) {
     uint32_t _cf = 0; uint32_t _flag_k = FK_NONE; uint32_t _flag_a = 0, _flag_b = 0;
     uint32_t effect = hle_d3d9fx_effect_new(pool), em[17], tech = 0, pass = 0, h = 0, stats, commits = 0;
     const char *passes[] = { "Ambient", "Lighting" };
+    const char *passes1[] = { "P0" };
     ok("effect object", effect != 0);
     if (!effect) return;
     ok("add technique", hle_d3d9fx_effect_add_tech(effect, "Base", passes, 2) == 1);
+    ok("add more techniques", hle_d3d9fx_effect_add_tech(effect, "Extra1", passes1, 1) == 2);
+    ok("add more techniques 2", hle_d3d9fx_effect_add_tech(effect, "Extra2", passes, 2) == 3);
     /* slots of the public 79-slot ID3DXEffect layout (d3dx9effect.h) */
     static const int EMAP[17] = { 0, 1, 2, 63 /*Begin*/, 67 /*End*/, 64 /*BeginPass*/, 66 /*EndPass*/,
                                   65 /*CommitChanges*/, 13 /*GetTechniqueByName*/, 15 /*GetPassByName*/,
@@ -97,7 +100,7 @@ static void effect_tests(uint32_t pool) {
     ok("effect texture roundtrip", eax == 0u && MEM32(g_val) == 0x99u);
 
     stats = hle_d3d9fx_effect_stats(effect, &commits);
-    ok("effect stats", (stats >> 16) == 1u && commits == 1u && (stats & 1u) == 0u);
+    ok("effect stats many techs", (stats >> 16) == 3u && commits == 1u && (stats & 1u) == 0u);
     XCALL(em[2], 1, effect);
     ok("effect final Release", eax == 0u);
 }
@@ -154,7 +157,16 @@ static void shader_lifetime_tests(void) {
     hle_d3d9fx_effect_set_device(effect, dev);
     ok("the effect holds a reference to its device", g_dev_ref == 2u);
     const char *passes[] = { "A", "B" };
-    uint32_t vs[2] = { 0x1000u, 0x1100u }, ps[2] = { 0x2000u, 0x2100u };
+    /* The effect reads each pass's constant table from the shader bytecode,
+     * so the passes get real (minimal) bytecode in guest memory: version
+     * token, END token, no CTAB. */
+    uint32_t vs[2], ps[2];
+    for (int i = 0; i < 2; i++) {
+        uint32_t *v = (uint32_t *)hle_alloc(8), *p = (uint32_t *)hle_alloc(8);
+        v[0] = 0xFFFE0101u; v[1] = 0x0000FFFFu;              /* vs_1_1, END */
+        p[0] = 0xFFFF0200u; p[1] = 0x0000FFFFu;              /* ps_2_0, END */
+        vs[i] = hle_va(v); ps[i] = hle_va(p);
+    }
     ok("technique with 2 passes", hle_d3d9fx_effect_add_tech_ct(effect, "T", passes, 2, vs, ps, NULL, NULL) == 1);
     uint32_t n = hle_va(hle_alloc(4));
     uint32_t created1 = 0, live1 = 0;

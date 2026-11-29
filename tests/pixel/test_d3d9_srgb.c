@@ -51,7 +51,8 @@ int main(void) {
     V *v=(V*)hle_ptr(*pdata);
     v[0]=qv(-1,1,0,0); v[1]=qv(1,1,1,0); v[2]=qv(-1,-1,0,1); v[3]=qv(1,-1,1,1);
     call("IDirect3DVertexBuffer9::Unlock",1,(uint32_t[]){*pvb});
-    call("IDirect3DDevice9::SetStreamSource",5,(uint32_t[]){dev,0,*pvb,0,sz});
+    /* Stride is bytes per vertex, not the size of the whole buffer. */
+    call("IDirect3DDevice9::SetStreamSource",5,(uint32_t[]){dev,0,*pvb,0,sizeof(V)});
     call("IDirect3DDevice9::SetFVF",2,(uint32_t[]){dev,0});
 
     uint32_t pixels[W*H];

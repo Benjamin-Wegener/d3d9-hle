@@ -397,7 +397,7 @@ void s_D3DXLoadSurfaceFromMemory(void) {
     uint32_t colorkey  = A32(9);
     if (!srcmem) {
         log_err("LoadSurfaceFromMemory: ungültiger Oberflächen-/Speicher-/Rechteckzeiger");
-        RET(D3DERR_INVALIDCALL, 10);
+        FAIL_RET(D3DERR_INVALIDCALL, 10);
     }
     RET(load_surface_from_memory_core(surf, dstpal, drect_va, hle_ptr(srcmem), src_fmt, src_pitch,
                                       srcpal, srect_va, filter, colorkey), 10);
@@ -416,7 +416,7 @@ void s_D3DXLoadSurfaceFromFileInMemory(void) {
     uint32_t srcinfo_va = A32(8);
     if (!srcdata || !srcsize) {
         log_err("LoadSurfaceFromFileInMemory: kein Bildspeicher");
-        RET(D3DERR_INVALIDCALL, 9);
+        FAIL_RET(D3DERR_INVALIDCALL, 9);
     }
     d3dx9_texture_info info;
     const uint8_t *top = NULL; uint32_t pitch = 0, fmt = 0; uint8_t *decoded = NULL;
@@ -432,7 +432,7 @@ void s_D3DXLoadSurfaceFromFileInMemory(void) {
         rect_mem = hle_alloc(sizeof(D3DRECT));
         if (!rect_mem) {
             log_err("LoadSurfaceFromFileInMemory: kein Speicher fuer Quellrechteck");
-            free(decoded); RET(D3DERR_OUTOFVIDEOMEMORY, 9);
+            free(decoded); FAIL_RET(D3DERR_OUTOFVIDEOMEMORY, 9);
         }
         D3DRECT r = { 0, 0, (int32_t)info.Width, (int32_t)info.Height };
         memcpy(rect_mem, &r, sizeof(r));
@@ -454,7 +454,7 @@ void s_D3DXLoadSurfaceFromFileA(void) {
     uint32_t filter   = A32(5);
     uint32_t colorkey = A32(6);
     uint32_t srcinfo_va = A32(7);
-    if (!path) { log_err("LoadSurfaceFromFileA: kein Dateiname"); RET(D3DERR_INVALIDCALL, 8); }
+    if (!path) { log_err("LoadSurfaceFromFileA: kein Dateiname"); FAIL_RET(D3DERR_INVALIDCALL, 8); }
     FILE *f = fopen(path, "rb");
     if (!f) {
         fprintf(stderr, "%sLoadSurfaceFromFileA: '%s' nicht lesbar\n", TAG, path);
@@ -464,12 +464,12 @@ void s_D3DXLoadSurfaceFromFileA(void) {
     fseek(f, 0, SEEK_END); long sz = ftell(f); fseek(f, 0, SEEK_SET);
     if (sz <= 0 || sz > (long)D3D9_TEX_MAX_SRC) {
         fclose(f); fprintf(stderr, "%sLoadSurfaceFromFileA: '%s' hat ungueltige Groesse %ld\n", TAG, path, sz);
-        RET(D3DERR_INVALIDCALL, 8);
+        FAIL_RET(D3DERR_INVALIDCALL, 8);
     }
     uint8_t *data = (uint8_t *)malloc((size_t)sz);
-    if (!data) { fclose(f); log_err("LoadSurfaceFromFileA: kein Speicher fuer Bilddaten"); RET(D3DERR_OUTOFVIDEOMEMORY, 8); }
+    if (!data) { fclose(f); log_err("LoadSurfaceFromFileA: kein Speicher fuer Bilddaten"); FAIL_RET(D3DERR_OUTOFVIDEOMEMORY, 8); }
     if (fread(data,1,(size_t)sz,f)!=(size_t)sz) {
-        free(data); fclose(f); log_err("LoadSurfaceFromFileA: kurze Datei"); RET(D3DERR_INVALIDCALL, 8);
+        free(data); fclose(f); log_err("LoadSurfaceFromFileA: kurze Datei"); FAIL_RET(D3DERR_INVALIDCALL, 8);
     }
     fclose(f);
     d3dx9_texture_info info;
@@ -486,7 +486,7 @@ void s_D3DXLoadSurfaceFromFileA(void) {
         rect_mem = hle_alloc(sizeof(D3DRECT));
         if (!rect_mem) {
             log_err("LoadSurfaceFromFileA: kein Speicher fuer Quellrechteck");
-            free(decoded); free(data); RET(D3DERR_OUTOFVIDEOMEMORY,8);
+            free(decoded); free(data); FAIL_RET(D3DERR_OUTOFVIDEOMEMORY,8);
         }
         D3DRECT r={0,0,(int32_t)info.Width,(int32_t)info.Height};
         memcpy(rect_mem,&r,sizeof(r)); srect_va=hle_va(rect_mem);
@@ -512,32 +512,32 @@ void s_D3DXLoadVolumeFromMemory(void) {
     uint32_t colorkey  = A32(10);
     if (!vol || !srcmem || !sbox_va) {
         log_err("LoadVolumeFromMemory: ungueltiger Ziel-, Speicher- oder Boxzeiger");
-        RET(D3DERR_INVALIDCALL, 11);
+        FAIL_RET(D3DERR_INVALIDCALL, 11);
     }
-    if (dstpal || srcpal) { log_err("LoadVolumeFromMemory: Paletten nicht unterstützt"); RET(D3DERR_NOTAVAILABLE, 11); }
-    if (colorkey) { log_err("LoadVolumeFromMemory: ColorKey nicht unterstützt"); RET(D3DERR_NOTAVAILABLE, 11); }
-    if (!filter_valid(filter)) { log_err("LoadVolumeFromMemory: ungueltiger Filter"); RET(D3DERR_INVALIDCALL, 11); }
+    if (dstpal || srcpal) { log_err("LoadVolumeFromMemory: Paletten nicht unterstützt"); FAIL_RET(D3DERR_NOTAVAILABLE, 11); }
+    if (colorkey) { log_err("LoadVolumeFromMemory: ColorKey nicht unterstützt"); FAIL_RET(D3DERR_NOTAVAILABLE, 11); }
+    if (!filter_valid(filter)) { log_err("LoadVolumeFromMemory: ungueltiger Filter"); FAIL_RET(D3DERR_INVALIDCALL, 11); }
     if (!d3d9_format_is_supported(src_fmt) || src_row == 0 || src_slice == 0) {
         log_err("LoadVolumeFromMemory: ungueltiges Quellformat oder Pitch");
-        RET(D3DERR_INVALIDCALL, 11);
+        FAIL_RET(D3DERR_INVALIDCALL, 11);
     }
-    if (d3d9_format_is_block_compressed(src_fmt)) { log_err("LoadVolumeFromMemory: block-compressed format not supported"); RET(D3DERR_NOTAVAILABLE, 11); }
+    if (d3d9_format_is_block_compressed(src_fmt)) { log_err("LoadVolumeFromMemory: block-compressed format not supported"); FAIL_RET(D3DERR_NOTAVAILABLE, 11); }
 
     void *desc_mem = hle_alloc(sizeof(D3DVOLUME_DESC));
     void *lb_mem = hle_alloc(sizeof(D3DLOCKED_BOX));
-    if (!desc_mem || !lb_mem) { if(desc_mem) hle_free(desc_mem); if(lb_mem) hle_free(lb_mem); RET(D3DERR_OUTOFVIDEOMEMORY, 11); }
+    if (!desc_mem || !lb_mem) { if(desc_mem) hle_free(desc_mem); if(lb_mem) hle_free(lb_mem); FAIL_RET(D3DERR_OUTOFVIDEOMEMORY, 11); }
     uint32_t desc_va = hle_va(desc_mem), lb_va = hle_va(lb_mem);
     uint32_t hr = hle_call_guest(hle_resolve("IDirect3DVolume9::GetDesc"), 2, (uint32_t[]){vol, desc_va});
     if (hr) {
         log_err("LoadVolumeFromMemory: GetDesc fehlgeschlagen");
-        hle_free(desc_mem); hle_free(lb_mem); RET(D3DERR_INVALIDCALL, 11);
+        hle_free(desc_mem); hle_free(lb_mem); FAIL_RET(D3DERR_INVALIDCALL, 11);
     }
     D3DVOLUME_DESC desc; memcpy(&desc, desc_mem, sizeof(desc));
 
     const D3DBOX *sb = (const D3DBOX *)hle_ptr(sbox_va);
     if (sb->Right <= sb->Left || sb->Bottom <= sb->Top || sb->Back <= sb->Front) {
         log_err("LoadVolumeFromMemory: ungueltige Quellbox");
-        hle_free(desc_mem); hle_free(lb_mem); RET(D3DERR_INVALIDCALL, 11);
+        hle_free(desc_mem); hle_free(lb_mem); FAIL_RET(D3DERR_INVALIDCALL, 11);
     }
     uint32_t sw = sb->Right - sb->Left, sh = sb->Bottom - sb->Top, sd = sb->Back - sb->Front;
     D3DBOX db;
@@ -545,13 +545,13 @@ void s_D3DXLoadVolumeFromMemory(void) {
     else { db.Left=0; db.Top=0; db.Front=0; db.Right=desc.Width; db.Bottom=desc.Height; db.Back=desc.Depth; }
     if (db.Right <= db.Left || db.Bottom <= db.Top || db.Back <= db.Front) {
         log_err("LoadVolumeFromMemory: ungueltige Zielbox");
-        hle_free(desc_mem); hle_free(lb_mem); RET(D3DERR_INVALIDCALL, 11);
+        hle_free(desc_mem); hle_free(lb_mem); FAIL_RET(D3DERR_INVALIDCALL, 11);
     }
     uint32_t dw = db.Right - db.Left, dh = db.Bottom - db.Top, dd = db.Back - db.Front;
-    if (dw != sw || dh != sh || dd != sd) { log_err("LoadVolumeFromMemory: scaling not supported"); hle_free(desc_mem); hle_free(lb_mem); RET(D3DERR_NOTAVAILABLE, 11); }
+    if (dw != sw || dh != sh || dd != sd) { log_err("LoadVolumeFromMemory: scaling not supported"); hle_free(desc_mem); hle_free(lb_mem); FAIL_RET(D3DERR_NOTAVAILABLE, 11); }
     if (db.Right > desc.Width || db.Bottom > desc.Height || db.Back > desc.Depth) {
         log_err("LoadVolumeFromMemory: Zielbox ausserhalb des Volumes");
-        hle_free(desc_mem); hle_free(lb_mem); RET(D3DERR_INVALIDCALL, 11);
+        hle_free(desc_mem); hle_free(lb_mem); FAIL_RET(D3DERR_INVALIDCALL, 11);
     }
 
     hr = hle_call_guest(hle_resolve("IDirect3DVolume9::LockBox"), 4, (uint32_t[]){vol, lb_va, dbox_va, 0});
@@ -565,13 +565,13 @@ void s_D3DXLoadVolumeFromMemory(void) {
     if (!bpp || !dbpp) {
         log_err("LoadVolumeFromMemory: Volumenformat nicht direkt kopierbar");
         hle_call_guest(hle_resolve("IDirect3DVolume9::UnlockBox"), 1, (uint32_t[]){vol});
-        hle_free(desc_mem); hle_free(lb_mem); RET(D3DERR_NOTAVAILABLE, 11);
+        hle_free(desc_mem); hle_free(lb_mem); FAIL_RET(D3DERR_NOTAVAILABLE, 11);
     }
     /* only same-format copy for now */
     if (src_fmt != desc.Format) {
         log_err("LoadVolumeFromMemory: format conversion not supported");
         hle_call_guest(hle_resolve("IDirect3DVolume9::UnlockBox"), 1, (uint32_t[]){vol});
-        hle_free(desc_mem); hle_free(lb_mem); RET(D3DERR_NOTAVAILABLE, 11);
+        hle_free(desc_mem); hle_free(lb_mem); FAIL_RET(D3DERR_NOTAVAILABLE, 11);
     }
     const uint8_t *src = (const uint8_t *)hle_ptr(srcmem);
     uint8_t *dst = (uint8_t *)hle_ptr(lb.pBits);
@@ -602,28 +602,28 @@ void s_D3DXLoadSurfaceFromSurface(void) {
 
     if (!is_surf9(dsrf) || !is_surf9(ssrf)) {
         log_err("LoadSurfaceFromSurface: kein gültiges Oberflächen-Objekt");
-        RET(D3DERR_INVALIDCALL, 8);
+        FAIL_RET(D3DERR_INVALIDCALL, 8);
     }
     if (dstpal || srcpal) {
         log_err("LoadSurfaceFromSurface: Paletten nicht unterstützt");
-        RET(D3DERR_NOTAVAILABLE, 8);
+        FAIL_RET(D3DERR_NOTAVAILABLE, 8);
     }
     if (!filter_valid(filter)) {
         log_err("LoadSurfaceFromSurface: ungültiger Filter");
-        RET(D3DERR_INVALIDCALL, 8);
+        FAIL_RET(D3DERR_INVALIDCALL, 8);
     }
 
     D3DSURFACE_DESC dd, sd;
     if (surf_get_desc(dsrf, &dd) != D3D_OK || surf_get_desc(ssrf, &sd) != D3D_OK) {
         log_err("LoadSurfaceFromSurface: GetDesc fehlgeschlagen");
-        RET(D3DERR_INVALIDCALL, 8);
+        FAIL_RET(D3DERR_INVALIDCALL, 8);
     }
     D3DRECT drect, srect;
     int dempty, sempty;
     if (!surface_rect(drect_va, dd.Width, dd.Height, &drect, &dempty) ||
         !surface_rect(srect_va, sd.Width, sd.Height, &srect, &sempty)) {
         log_err("LoadSurfaceFromSurface: ungültiges Rechteck");
-        RET(D3DERR_INVALIDCALL, 8);
+        FAIL_RET(D3DERR_INVALIDCALL, 8);
     }
     if (dempty || sempty) RET(D3D_OK, 8);
 
@@ -631,12 +631,12 @@ void s_D3DXLoadSurfaceFromSurface(void) {
     /* Both are IDirect3DSurface9 objects: LockRect(this, out, rect, flags). */
     if (surf_lock_rect(ssrf, 0x10u /* D3DLOCK_READONLY */, &sl) != D3D_OK || !sl.pBits) {
         log_err("LoadSurfaceFromSurface: Quelle nicht sperrbar");
-        RET(D3DERR_INVALIDCALL, 8);
+        FAIL_RET(D3DERR_INVALIDCALL, 8);
     }
     if (surf_lock_rect(dsrf, 0, &dl) != D3D_OK || !dl.pBits) {
         surf_unlock_rect(ssrf);
         log_err("LoadSurfaceFromSurface: Ziel nicht sperrbar");
-        RET(D3DERR_INVALIDCALL, 8);
+        FAIL_RET(D3DERR_INVALIDCALL, 8);
     }
     size_t soff;
     if (!src_offset((uint32_t)srect.x1, (uint32_t)srect.y1,
@@ -644,7 +644,7 @@ void s_D3DXLoadSurfaceFromSurface(void) {
         surf_unlock_rect(dsrf);
         surf_unlock_rect(ssrf);
         log_err("LoadSurfaceFromSurface: block-komprimiertes Quellrechteck nicht blockausgerichtet");
-        RET(D3DERR_INVALIDCALL, 8);
+        FAIL_RET(D3DERR_INVALIDCALL, 8);
     }
     int rc = copy_rect((const uint8_t *)hle_ptr(sl.pBits) + soff,
                        (uint32_t)sl.Pitch, sd.Format,
@@ -673,22 +673,22 @@ void s_D3DXFilterTexture(void) {
 
     if (!is_tex9(tex)) {
         log_err("FilterTexture: keine Textur");
-        RET(D3DERR_INVALIDCALL, 4);
+        FAIL_RET(D3DERR_INVALIDCALL, 4);
     }
     if (palette) {
         log_err("FilterTexture: Palette nicht unterstützt");
-        RET(D3DERR_NOTAVAILABLE, 4);
+        FAIL_RET(D3DERR_NOTAVAILABLE, 4);
     }
     if (!filter_valid(filter)) {
         log_err("FilterTexture: ungültiger Filter");
-        RET(D3DERR_INVALIDCALL, 4);
+        FAIL_RET(D3DERR_INVALIDCALL, 4);
     }
 
     uint32_t levels = tex_level_count(tex);
     if (srclevel == D3DX_DEFAULT) srclevel = 0;
     if (!levels || srclevel >= levels) {
         log_err("FilterTexture: ungültiges SrcLevel");
-        RET(D3DERR_INVALIDCALL, 4);
+        FAIL_RET(D3DERR_INVALIDCALL, 4);
     }
     if (srclevel + 1 >= levels) RET(D3D_OK, 4);      /* no lower levels */
 
@@ -696,7 +696,7 @@ void s_D3DXFilterTexture(void) {
     if (tex_level_desc(tex, srclevel, &d0) != 0 ||
         !d3d9_format_is_supported(d0.Format) || !dst_bpp(d0.Format)) {
         log_err("FilterTexture: Format nicht filterbar");
-        RET(D3DERR_NOTAVAILABLE, 4);
+        FAIL_RET(D3DERR_NOTAVAILABLE, 4);
     }
 
     int mode = filter_mode(filter_resolve(filter));
@@ -705,17 +705,17 @@ void s_D3DXFilterTexture(void) {
         if (tex_level_desc(tex, m - 1u, &sm) != 0 || tex_level_desc(tex, m, &dm) != 0 ||
             sm.Format != dm.Format) {
             log_err("FilterTexture: Mip-Level passt nicht");
-            RET(D3DERR_INVALIDCALL, 4);
+            FAIL_RET(D3DERR_INVALIDCALL, 4);
         }
         D3DLOCKED_RECT sl, dl;
         if (tex_lock_level(tex, m - 1u, &sl) != 0) {
             log_err("FilterTexture: LockRect (Quelle) fehlgeschlagen");
-            RET(D3DERR_INVALIDCALL, 4);
+            FAIL_RET(D3DERR_INVALIDCALL, 4);
         }
         if (tex_lock_level(tex, m, &dl) != 0) {
             tex_unlock_level(tex, m - 1u);
             log_err("FilterTexture: LockRect (Ziel) fehlgeschlagen");
-            RET(D3DERR_INVALIDCALL, 4);
+            FAIL_RET(D3DERR_INVALIDCALL, 4);
         }
         uint32_t sw = sm.Width, sh = sm.Height, dw = dm.Width, dh = dm.Height;
         uint32_t src_pitch = (uint32_t)sl.Pitch, dst_pitch = (uint32_t)dl.Pitch;
@@ -734,7 +734,7 @@ void s_D3DXFilterTexture(void) {
         tex_unlock_level(tex, m - 1u);
         if (rc != 0) {
             log_err("FilterTexture: Mip-Level konnte nicht gefiltert werden");
-            RET(D3DERR_NOTAVAILABLE, 4);
+            FAIL_RET(D3DERR_NOTAVAILABLE, 4);
         }
     }
     RET(D3D_OK, 4);
@@ -929,20 +929,20 @@ void s_D3DXSaveSurfaceToFileInMemory(void) {
     uint32_t surf      = A32(2);
     uint32_t palette   = A32(3);
     uint32_t srect_va  = A32(4);
-    if (!ppDestBuf) { RET(D3DERR_INVALIDCALL, 5); }
+    if (!ppDestBuf) { FAIL_RET(D3DERR_INVALIDCALL, 5); }
     char tmpname[128];
     snprintf(tmpname, sizeof tmpname, "/tmp/d3dx_savesurf_%u.bin", (unsigned)time(NULL));
     uint32_t hr = d3dx_save_surface_to_file_host(tmpname, ffmt, surf, palette, srect_va);
     if (hr != D3D_OK) { remove(tmpname); RET(hr, 5); }
     FILE *f = fopen(tmpname, "rb");
-    if (!f) { remove(tmpname); RET(D3DERR_NOTAVAILABLE, 5); }
+    if (!f) { remove(tmpname); FAIL_RET(D3DERR_NOTAVAILABLE, 5); }
     fseek(f, 0, SEEK_END);
     long sz = ftell(f);
     fseek(f, 0, SEEK_SET);
-    if (sz <= 0) { fclose(f); remove(tmpname); RET(D3DERR_NOTAVAILABLE, 5); }
+    if (sz <= 0) { fclose(f); remove(tmpname); FAIL_RET(D3DERR_NOTAVAILABLE, 5); }
     void *data = malloc((size_t)sz);
     if (!data) { fclose(f); remove(tmpname); RET(0x8007000Eu, 5); }
-    if (fread(data, 1, (size_t)sz, f) != (size_t)sz) { free(data); fclose(f); remove(tmpname); RET(D3DERR_NOTAVAILABLE, 5); }
+    if (fread(data, 1, (size_t)sz, f) != (size_t)sz) { free(data); fclose(f); remove(tmpname); FAIL_RET(D3DERR_NOTAVAILABLE, 5); }
     fclose(f);
     remove(tmpname);
     uint32_t buf = d3dx9_buffer_new(data, (size_t)sz);

@@ -7,6 +7,9 @@
  * can call the dynamic library without bundling its headers.
  */
 #include "d3dx9_hlsl.h"
+#include "d3dx9_shadercache.h"
+
+#define CACHE_KEY_VERSION 1u
 
 #include <dlfcn.h>
 #include <pthread.h>
@@ -14,6 +17,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 
 /* ---- minimal vkd3d-shader ABI (public API) ---- */
 enum {
@@ -119,6 +123,86 @@ static pfn_vkd3d_shader_serialize_dxbc g_serialize_dxbc;
 static pfn_vkd3d_shader_free_dxbc g_free_dxbc;
 static int g_load_ok; /* -1 unavailable, 1 ok */
 
+/* Number of real vkd3d compile calls in this process. Tests use it to prove a
+ * warm cache does not call the library (and works when the library is gone). */
+static volatile unsigned g_compile_calls;
+unsigned hle_vkd3d_compile_calls(void) { return g_compile_calls; }
+
+/* Cache-hit buffers are malloc'd here, not by vkd3d; remember them so
+ * hle_vkd3d_free_code() releases them with free() even when vkd3d is loaded. */
+#define CACHE_PTR_MAX 512
+static pthread_mutex_t g_cache_ptr_mx = PTHREAD_MUTEX_INITIALIZER;
+static void *g_cache_ptrs[CACHE_PTR_MAX];
+static int g_cache_ptr_n;
+static void cache_track(void *p) {
+    pthread_mutex_lock(&g_cache_ptr_mx);
+    if (g_cache_ptr_n < CACHE_PTR_MAX) g_cache_ptrs[g_cache_ptr_n++] = p;
+    pthread_mutex_unlock(&g_cache_ptr_mx);
+}
+static int cache_untrack(void *p) {
+    int found = 0;
+    pthread_mutex_lock(&g_cache_ptr_mx);
+    for (int i = 0; i < g_cache_ptr_n; i++) if (g_cache_ptrs[i] == p) {
+        g_cache_ptrs[i] = g_cache_ptrs[--g_cache_ptr_n];
+        found = 1; break;
+    }
+    pthread_mutex_unlock(&g_cache_ptr_mx);
+    return found;
+}
+
+
+static int hlsl_trace(void) {
+    static int v = -1;
+    if (v < 0) { const char *e = getenv("D3DX9FXTRACE"); v = e && *e && strcmp(e, "0"); }
+    return v;
+}
+#define HTRACE(...) do { if (hlsl_trace()) fprintf(stderr, __VA_ARGS__); } while (0)
+
+/* Stable token for the vkd3d library actually in use: path + size + mtime. */
+static void vkd3d_token(char *out, size_t cap) {
+    const char *fixed = getenv("PCRECOMP_VKD3D_TOKEN");
+    if (fixed && *fixed) { snprintf(out, cap, "%s", fixed); return; }
+    const char *path = getenv("HLE_VKD3D_SHADER");
+    struct stat st;
+    unsigned char h[32];
+    if (path && stat(path, &st) == 0)
+        snprintf(out, cap, "%s/%llu/%llu", path,
+                 (unsigned long long)st.st_size, (unsigned long long)st.st_mtime);
+    else
+        snprintf(out, cap, "%s", path ? path : "system");
+    hle_sha256(out, strlen(out), h);
+    snprintf(out, cap, "%02x%02x%02x%02x", h[0], h[1], h[2], h[3]);
+}
+
+/* Key over every input that can change the compiled result. Format version is
+ * part of the key so a cache-layout change can never read an old entry. */
+static void cache_key(unsigned char key[32], const char *source, size_t source_size,
+                      const char *entry, const char *profile,
+                      const hle_vkd3d_macro *defines, unsigned define_count,
+                      unsigned flags) {
+    unsigned char *buf = (unsigned char *)malloc(source_size + 4096);
+    size_t n = 0;
+    if (!buf) { hle_sha256("no-memory", 9, key); return; }
+    memcpy(buf, source, source_size); n = source_size;
+    char rest[3072];
+    int w = snprintf(rest, sizeof rest, "|%s|%s|%u|%u|",
+                     entry ? entry : "main", profile ? profile : "", flags, CACHE_KEY_VERSION);
+    memcpy(buf + n, rest, (size_t)w); n += (size_t)w;
+    for (unsigned i = 0; i < define_count && defines; i++) {
+        w = snprintf(rest, sizeof rest, "%s=%s|",
+                     defines[i].name ? defines[i].name : "",
+                     defines[i].definition ? defines[i].definition : "");
+        if (n + (size_t)w < source_size + 4096) { memcpy(buf + n, rest, (size_t)w); n += (size_t)w; }
+    }
+    char token[64];
+    vkd3d_token(token, sizeof token);
+    w = snprintf(rest, sizeof rest, "|%s", token);
+    if (n + (size_t)w < source_size + 4096) { memcpy(buf + n, rest, (size_t)w); n += (size_t)w; }
+    hle_sha256(buf, n, key);
+    free(buf);
+}
+
+
 static void do_load(void) {
     const char *path = getenv("HLE_VKD3D_SHADER");
     const char *names[] = { path, "libvkd3d-shader.1.dylib", "libvkd3d-shader.dylib",
@@ -205,10 +289,14 @@ void hle_vkd3d_free_messages(char *messages) {
 void hle_vkd3d_free_code(hle_vkd3d_code *code) {
     struct vkd3d_shader_code tmp;
     if (!code || !code->code) return;
-    tmp.code = code->code;
-    tmp.size = code->size;
-    if (ensure_loaded() && g_free_code) g_free_code(&tmp);
-    else free(code->code);
+    if (cache_untrack(code->code)) {
+        free(code->code);                 /* our cache copy, never vkd3d-owned */
+    } else {
+        tmp.code = code->code;
+        tmp.size = code->size;
+        if (ensure_loaded() && g_free_code) g_free_code(&tmp);
+        else free(code->code);
+    }
     code->code = NULL;
     code->size = 0;
 }
@@ -236,6 +324,28 @@ int hle_vkd3d_compile_hlsl(const char *source, size_t source_size,
     if (messages) *messages = NULL;
     if (out) { out->code = NULL; out->size = 0; }
     if (!source || !profile || !out) return HLE_VKD3D_ERR_INVALID;
+
+    unsigned char key[32];
+    cache_key(key, source, source_size, entry_point, profile,
+              defines, define_count, flags);
+    char *cached_profile = NULL, *cached_msgs = NULL;
+    void *cached_code = NULL;
+    size_t cached_size = 0;
+    if (hle_shader_cache_get(key, sizeof key, &cached_profile, &cached_code,
+                             &cached_size, &cached_msgs)) {
+        out->size = cached_size;
+        out->code = cached_code;
+        if (messages) *messages = cached_msgs;
+        else { hle_shader_cache_free(cached_msgs); cached_msgs = NULL; }
+        cache_track(cached_code);
+        HTRACE("[d3dx9_hlsl] shader cache HIT entry=%s profile=%s (%zu bytes)\n",
+               entry_point ? entry_point : "main", cached_profile, cached_size);
+        hle_shader_cache_free(cached_profile);
+        return HLE_VKD3D_OK;
+    }
+    HTRACE("[d3dx9_hlsl] shader cache MISS entry=%s profile=%s\n",
+           entry_point ? entry_point : "main", profile);
+
     if (!ensure_loaded()) return HLE_VKD3D_ERR_UNAVAILABLE;
 
     memset(&info, 0, sizeof info);
@@ -291,7 +401,34 @@ int hle_vkd3d_compile_hlsl(const char *source, size_t source_size,
     info.log_level = VKD3D_SHADER_LOG_INFO;
     info.source_name = source_name;
 
+    g_compile_calls++;
     rc = g_compile(&info, &vk_out, &vk_messages);
+
+    /* vkd3d emits little/no valid code for the legacy ps_1_x targets (E7002
+     * "texld is not supported", E9015 register limits); native D3DX handles
+     * them. Our D3D9 runtime re-translates the bytecode to Metal, so the shader
+     * version is only a label here. Retry the unsupported target as a supported
+     * one, but only after the original target actually failed, and trace it.
+     * GetPixelShaderProfile/Caps report the device profile and are unaffected;
+     * D3DXGetShaderVersion then reads the (fallback) bytecode version. */
+    if (rc != 0) {
+        const char *fb = NULL;
+        if (profile[0] == 'p' && profile[1] == 's' && profile[2] == '_' &&
+            profile[3] == '1' && profile[4] != 0)
+            fb = "ps_2_0";
+        else if (strcmp(profile, "vs_1_1") == 0)
+            fb = "vs_2_0";
+        if (fb) {
+            if (vk_messages) { g_free_messages(vk_messages); vk_messages = NULL; }
+            if (vk_out.code) { struct vkd3d_shader_code tmp = vk_out; g_free_code(&tmp); }
+            memset(&vk_out, 0, sizeof vk_out);
+            fprintf(stderr, "[d3dx9_hlsl] target %s failed (%d); retrying as %s (vkd3d ps_1_x/vs_1_1 gap)\n",
+                    profile, rc, fb);
+            hlsl.profile = fb;
+            g_compile_calls++;
+            rc = g_compile(&info, &vk_out, &vk_messages);
+        }
+    }
     free(macros);
 
     if (messages) *messages = vk_messages;
@@ -319,6 +456,10 @@ int hle_vkd3d_compile_hlsl(const char *source, size_t source_size,
         struct vkd3d_shader_code tmp = vk_out;
         g_free_code(&tmp);
     }
+    if (hle_shader_cache_put(key, sizeof key, hlsl.profile,
+                             out->code, out->size, vk_messages))
+        HTRACE("[d3dx9_hlsl] shader cache WRITE entry=%s profile=%s\n",
+               entry_point ? entry_point : "main", hlsl.profile);
     return HLE_VKD3D_OK;
 }
 

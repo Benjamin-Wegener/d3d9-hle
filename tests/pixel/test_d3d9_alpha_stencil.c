@@ -1,8 +1,8 @@
 /* Alpha test / stencil / depth bias / blend op / separate alpha blend /
  * color write masks: public-doc validation (invalid enum -> D3DERR_INVALIDCALL),
- * honest draw behavior (the Metal backend cannot apply the combination ->
- * D3DERR_NOTAVAILABLE) and a pixel check. Alpha test is supported by the
- * HLE's fixed-function pipeline. */
+ * honest draw behavior (unsupported combinations -> D3DERR_NOTAVAILABLE;
+ * stencil is real for D24S8/D24FS8) and a pixel check. Alpha test is supported
+ * by the HLE's fixed-function pipeline. */
 #include "test_d3d9_common.h"
 
 #define W 32
@@ -79,7 +79,9 @@ int main(void) {
 
     /* Honest draws: unsupported combinations -> D3DERR_NOTAVAILABLE. */
     ok("SetRenderState(STENCILENABLE,1)", set_rs(dev, D3DRS_STENCILENABLE, 1));
-    ok("DrawPrimitive with stencil == D3DERR_NOTAVAILABLE", draw(dev) == D3DERR_NOTAVAILABLE);
+    /* D24S8 has a real 8-bit stencil attachment and the Metal backend applies
+     * the stencil states, so a stencil-enabled draw is no longer an error. */
+    ok("DrawPrimitive with stencil == D3D_OK", draw(dev) == D3D_OK);
     ok("SetRenderState(STENCILENABLE,0)", set_rs(dev, D3DRS_STENCILENABLE, 0));
     ok("SetRenderState(SEPARATEALPHABLENDENABLE,0)", set_rs(dev, D3DRS_SEPARATEALPHABLENDENABLE, 0));
     ok("DrawPrimitive after stencil off == D3D_OK", draw(dev) == D3D_OK);
@@ -91,14 +93,18 @@ int main(void) {
     ok("DrawPrimitive with SLOPESCALEDDEPTHBIAS != 0 == D3DERR_NOTAVAILABLE", draw(dev) == D3DERR_NOTAVAILABLE);
     ok("SetRenderState(SLOPESCALEDDEPTHBIAS,0)", set_rs(dev, D3DRS_SLOPESCALEDEPTHBIAS, 0));
 
+    /* D3DRS_COLORWRITEENABLE and D3DRS_BLENDOP are documented D3D9 states;
+     * the backend implements both, so a draw with a non-default value is
+     * legal (D3D_OK). COLORWRITEENABLE1..3 only affect additional render
+     * targets (NumSimultaneousRTs == 1 here), so they have no effect. */
     ok("SetRenderState(COLORWRITEENABLE,0)", set_rs(dev, D3DRS_COLORWRITEENABLE, 0));
-    ok("DrawPrimitive with COLORWRITEENABLE == 0 == D3DERR_NOTAVAILABLE", draw(dev) == D3DERR_NOTAVAILABLE);
+    ok("DrawPrimitive with COLORWRITEENABLE == 0 == D3D_OK", draw(dev) == D3D_OK);
     ok("SetRenderState(COLORWRITEENABLE,0xF)", set_rs(dev, D3DRS_COLORWRITEENABLE, 0xF));
     ok("SetRenderState(COLORWRITEENABLE2,0x4)", set_rs(dev, D3DRS_COLORWRITEENABLE2, 0x4));
-    ok("DrawPrimitive with COLORWRITEENABLE2 == 0x4 == D3DERR_NOTAVAILABLE", draw(dev) == D3DERR_NOTAVAILABLE);
+    ok("DrawPrimitive with COLORWRITEENABLE2 == 0x4 == D3D_OK", draw(dev) == D3D_OK);
     ok("SetRenderState(COLORWRITEENABLE2,0xF)", set_rs(dev, D3DRS_COLORWRITEENABLE2, 0xF));
     ok("SetRenderState(BLENDOP,SUBTRACT)", set_rs(dev, D3DRS_BLENDOP, D3DBLENDOP_SUBTRACT));
-    ok("DrawPrimitive with BLENDOP != ADD == D3DERR_NOTAVAILABLE", draw(dev) == D3DERR_NOTAVAILABLE);
+    ok("DrawPrimitive with BLENDOP != ADD == D3D_OK", draw(dev) == D3D_OK);
     ok("SetRenderState(BLENDOP,ADD)", set_rs(dev, D3DRS_BLENDOP, D3DBLENDOP_ADD));
 
     ok("SetRenderState(SEPARATEALPHABLENDENABLE,1)", set_rs(dev, D3DRS_SEPARATEALPHABLENDENABLE, 1));
@@ -121,6 +127,25 @@ int main(void) {
     ok("Metal RT readback == 0xFF123456",
        hle_d3d9_metal_read_pixels(0, 0, W, H, rt, W * 4) == 0);
     ok("all pixels == 0xFF123456", all_px(rt, 0xFF123456u));
+
+    /* Pixel effect of the documented write mask: a red-only mask must write R
+     * and leave G, B and A at the cleared background values. */
+    Vtx tri[3] = { vertex(4.0f, 4.0f, 0.0f, 0.0f, 1.0f, 0.0f, 1.0f),
+                   vertex(28.0f, 4.0f, 0.0f, 0.0f, 1.0f, 0.0f, 1.0f),
+                   vertex(4.0f, 28.0f, 0.0f, 0.0f, 1.0f, 0.0f, 1.0f) };
+    uint32_t vb = make_vb(dev, tri, 3);
+    ok("CreateVertexBuffer for write-mask draw", vb != 0);
+    set_rs(dev, 7 /* D3DRS_ZENABLE */, 0);
+    clear(dev, 0xFF123456u, D3DCLEAR_TARGET, 1.0f);
+    set_rs(dev, D3DRS_COLORWRITEENABLE, 0x1);
+    draw_triangle(dev, vb);
+    uint32_t masked = 0;
+    ok("write-mask Metal readback",
+       hle_d3d9_metal_read_pixels(8, 8, 1, 1, &masked, 4) == 0);
+    ok("COLORWRITEENABLE=1 writes red only", masked == 0xFF003456u);
+    if (masked != 0xFF003456u)
+        printf("    masked pixel 0x%08X (want 0xFF003456)\n", masked);
+    set_rs(dev, D3DRS_COLORWRITEENABLE, 0xF);
 
     printf(fails == 0 ? "test_d3d9_alpha_stencil: OK\n" : "test_d3d9_alpha_stencil: FAILED\n");
     return fails != 0;

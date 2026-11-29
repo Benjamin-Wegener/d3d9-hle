@@ -100,6 +100,22 @@ static void arg_expr(uint32_t arg, uint32_t stage_const, int is_color, int has_d
     (void)stage_const;
 }
 
+/* Public D3D9 fog formulas (Fog Formulas / Vertex Fog / Pixel Fog):
+ *   LINEAR: f = clamp((end - d) / (end - start), 0, 1)
+ *   EXP:    f = clamp(exp(-density * d), 0, 1)
+ *   EXP2:   f = clamp(exp(-(density * d)^2), 0, 1)
+ * d is documented as |z_camera| for vertex fog, the camera-to-vertex distance
+ * with D3DRS_RANGEFOGENABLE, and the projected/w depth for per-pixel fog. */
+static void emit_fog_formula(sbuf_t *s, uint32_t mode, const char *dist, const char *dst) {
+    if (mode == D3D9_FOG_LINEAR) {
+        sb_add(s, "  { float d = %s; %s = clamp((u.fogEnd - d) / max(u.fogEnd - u.fogStart, 1e-6), 0.0, 1.0); }\n", dist, dst);
+    } else if (mode == D3D9_FOG_EXP) {
+        sb_add(s, "  { float d = %s; %s = clamp(exp(-u.fogDensity * d), 0.0, 1.0); }\n", dist, dst);
+    } else {
+        sb_add(s, "  { float d = %s; float f = u.fogDensity * d; %s = clamp(exp(-f*f), 0.0, 1.0); }\n", dist, dst);
+    }
+}
+
 int d3d9_ffp_generate(const d3d9_ffp_desc_t *desc, char **out_msl, size_t *out_len, const char **err) {
     sbuf_t s;
     uint32_t fvf, texcount, i, j;
@@ -179,12 +195,14 @@ int d3d9_ffp_generate(const d3d9_ffp_desc_t *desc, char **out_msl, size_t *out_l
         for (i = 0; i < texcount; i++) sb_add(&s, "  float2 uv%u;\n", i);
         for (i = 0; i < (desc->stage_count ? desc->stage_count : 1); i++) sb_add(&s, "  float2 uvs%u;\n", i);
         sb_add(&s, "  float fogFactor;\n");
+        /* Per-pixel (table) fog needs the projected position in the fragment
+         * stage: its depth is the documented eye-relative w / device z. */
+        sb_add(&s, "  float4 fogClip;\n");
         sb_add(&s, "  float4 clipPos;\n");
         sb_add(&s, "};\n\n");
 
         /* Emit the vertex shader body with access to the attribute indices. */
-        sb_add(&s, "vertex VSOut ffp_vs(VSIn in [[stage_in]], constant FFPUniforms& u [[buffer(1)]],\n");
-        sb_add(&s, "                      constant D3D9Clip& clip [[buffer(4)]]) {\n");
+        sb_add(&s, "static VSOut ffp_vs_body(VSIn in, constant FFPUniforms& u, constant D3D9Clip& clip) {\n");
         sb_add(&s, "  VSOut o;\n");
         if (has_rhw) {
             /* XYZRHW: x,y are screen pixels, z is depth, w is rhw (1/w).
@@ -338,25 +356,59 @@ int d3d9_ffp_generate(const d3d9_ffp_desc_t *desc, char **out_msl, size_t *out_l
         }
     } /* attribute-index scope */
 
-    /* fog factor: for XYZRHW use the original z (screen depth), for XYZ use
-     * NDC z (o.pos.z / o.pos.w). Public D3D9 docs: XYZRHW z is already the
-     * viewport depth, no perspective divide applies. */
+    /* Fog distance, public D3D9 docs:
+     * - XYZRHW z is already viewport depth; no perspective divide applies.
+     * - Vertex fog uses |z| in camera space, or the camera-to-vertex distance
+     *   when D3DRS_RANGEFOGENABLE is set. NDC depth is NOT a world distance.
+     * - Per-pixel (table) fog is a fragment-stage calculation: pass the clip
+     *   position through and take device z for an affine projection, or the
+     *   eye-relative w for a compliant perspective projection. Range fog does
+     *   not apply to table fog (no hardware supports per-pixel range fog). */
     if (desc->fog_mode == D3D9_FOG_NONE) {
         sb_add(&s, "  o.fogFactor = 1.0;\n");
+        sb_add(&s, "  o.fogClip = float4(0.0);\n");
+    } else if (has_rhw || !desc->fog_table_mode) {
+        const char *dist = has_rhw ? "in.pos.z"
+                          : (desc->range_fog_enable ? "length(_csPos)" : "abs(_csPos.z)");
+        emit_fog_formula(&s, desc->fog_mode, dist, "o.fogFactor");
+        sb_add(&s, "  o.fogClip = float4(0.0);\n");
     } else {
-        const char *dist = has_rhw ? "in.pos.z" : "o.pos.z / max(o.pos.w, 1e-6)";
-        if (desc->fog_mode == D3D9_FOG_LINEAR) {
-            sb_add(&s, "  { float d = %s; o.fogFactor = clamp((u.fogEnd - d) / max(u.fogEnd - u.fogStart, 1e-6), 0.0, 1.0); }\n", dist);
-        } else if (desc->fog_mode == D3D9_FOG_EXP) {
-            sb_add(&s, "  { float d = %s; o.fogFactor = clamp(exp(-u.fogDensity * d), 0.0, 1.0); }\n", dist);
-        } else {
-            sb_add(&s, "  { float d = %s; float f = u.fogDensity * d; o.fogFactor = clamp(exp(-f*f), 0.0, 1.0); }\n", dist);
-        }
+        /* Pixel fog: the vertex stage only forwards the interpolated clip
+         * position; the fragment stage below computes the fog factor. */
+        sb_add(&s, "  o.fogFactor = 1.0;\n");
+        sb_add(&s, "  o.fogClip = o.pos;\n");
     }
     /* XYZRHW has no world-space position; disable world-space clip planes. */
     if (has_rhw) sb_add(&s, "  o.clipPos = float4(0.0);\n");
     else sb_add(&s, "  o.clipPos = u.world * in.pos;\n");
-    sb_add(&s, "  return o;\n}\n\n");
+    sb_add(&s, "  (void)clip;\n  return o;\n}\n\n");
+    sb_add(&s, "vertex VSOut ffp_vs(VSIn in [[stage_in]], constant FFPUniforms& u [[buffer(1)]],\n"
+               "                    constant D3D9Clip& clip [[buffer(4)]]) {\n"
+               "  return ffp_vs_body(in, u, clip);\n}\n\n");
+    /* Fixed-function vertex processing feeding a translated pixel shader
+     * (a pixel shader bound with no vertex shader, as post-processing passes
+     * on pre-transformed quads do). The output matches the translated
+     * shaders' interface: color0/1 = diffuse/specular, uv# = texcoord #. */
+    {
+        unsigned sc = desc->stage_count ? desc->stage_count : 1;
+        sb_add(&s, "struct FFPPSOut {\n  float4 pos [[position]];\n"
+                   "  float4 color0 [[user(color0)]];\n  float4 color1 [[user(color1)]];\n");
+        for (unsigned k = 0; k < 8; k++) sb_add(&s, "  float4 uv%u [[user(uv%u)]];\n", k, k);
+        for (unsigned k = 0; k < 16; k++) sb_add(&s, "  float4 v%u [[user(v%u)]];\n", k, k);
+        sb_add(&s, "};\n");
+        sb_add(&s, "vertex FFPPSOut ffp_vs_ps(VSIn in [[stage_in]], constant FFPUniforms& u [[buffer(1)]],\n"
+                   "                         constant D3D9Clip& clip [[buffer(4)]]) {\n"
+                   "  VSOut f = ffp_vs_body(in, u, clip);\n  FFPPSOut o;\n"
+                   "  o.pos = f.pos; o.color0 = f.diffuse; o.color1 = f.specular;\n");
+        for (unsigned k = 0; k < 8; k++) {
+            if (k < sc) sb_add(&s, "  o.uv%u = float4(f.uvs%u, 0.0, 1.0);\n", k, k);
+            else if (k < texcount) sb_add(&s, "  o.uv%u = float4(f.uv%u, 0.0, 1.0);\n", k, k);
+            else sb_add(&s, "  o.uv%u = float4(0.0, 0.0, 0.0, 1.0);\n", k);
+        }
+        for (unsigned k = 0; k < 16; k++)
+            sb_add(&s, "  o.v%u = %s;\n", k, k < 8 ? (const char *[]){"o.uv0","o.uv1","o.uv2","o.uv3","o.uv4","o.uv5","o.uv6","o.uv7"}[k] : "float4(0.0)");
+        sb_add(&s, "  return o;\n}\n\n");
+    }
 
     /* fragment shader */
     sb_add(&s, "fragment float4 ffp_ps(VSOut in [[stage_in]], constant FFPUniforms& u [[buffer(1)]],\n");
@@ -376,6 +428,18 @@ int d3d9_ffp_generate(const d3d9_ffp_desc_t *desc, char **out_msl, size_t *out_l
     sb_add(&s, "  for (uint i = 0u; i < 6u; ++i)\n"
                 "    if ((clip.mask.x & (1u << i)) != 0u && dot(clip.planes[i], in.clipPos) < 0.0f)\n"
                 "      discard_fragment();\n");
+    sb_add(&s, "  float _ffpFog = in.fogFactor;\n");
+    if (desc->fog_mode != D3D9_FOG_NONE && desc->fog_table_mode && !has_rhw) {
+        /* Pixel Fog: an affine projection (fourth column 0,0,0,1) uses the
+         * device-space z of every pixel; a compliant perspective projection
+         * uses the eye-relative w. D3DRS_RANGEFOGENABLE is deliberately
+         * ignored here: per-pixel range fog has no hardware support. */
+        const float *p = desc->proj_matrix;
+        int affine = p[3] == 0.0f && p[7] == 0.0f && p[11] == 0.0f && p[15] == 1.0f;
+        const char *dist = affine ? "clamp(in.fogClip.z / max(in.fogClip.w, 1e-6), 0.0, 1.0)"
+                                  : "abs(in.fogClip.w)";
+        emit_fog_formula(&s, desc->fog_mode, dist, "_ffpFog");
+    }
 
     /* With lighting, in.diffuse carries the lit color regardless of whether a
      * diffuse vertex attribute exists; the texture stages modulate from it. */
@@ -631,7 +695,7 @@ int d3d9_ffp_generate(const d3d9_ffp_desc_t *desc, char **out_msl, size_t *out_l
 
     /* fog */
     if (desc->fog_mode != D3D9_FOG_NONE) {
-        sb_add(&s, "  current.rgb = mix(u.fogColor.rgb, current.rgb, in.fogFactor);\n");
+        sb_add(&s, "  current.rgb = mix(u.fogColor.rgb, current.rgb, _ffpFog);\n");
     }
     /* alpha test */
     if (desc->alpha_test_enable) {

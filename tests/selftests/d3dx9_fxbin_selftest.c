@@ -137,8 +137,9 @@ int main(void) {
     g_blob = build_blob(&g_blob_size);
     ok("valid blob parses", hle_d3d9fxbin_parse((const uint8_t *)hle_ptr(g_blob), g_blob_size, &desc) == 1);
     ok("parsed params", desc.nparam == 2u && !strcmp(desc.param[0], "Time") && !strcmp(desc.param[1], "World"));
-    ok("parsed technique", desc.ntech == 1u && !strcmp(desc.tech[0], "Base"));
-    ok("parsed passes", desc.npass[0] == 2u && !strcmp(desc.pass[0][0], "Lit") && !strcmp(desc.pass[0][1], "Shadow"));
+    ok("parsed technique", desc.ntech == 1u && !strcmp(desc.techs[0].name, "Base"));
+    ok("parsed passes", desc.techs[0].npass == 2u && !strcmp(desc.techs[0].passes[0].name, "Lit") && !strcmp(desc.techs[0].passes[1].name, "Shadow"));
+    hle_d3d9fxbin_free(&desc);
 
     b = (uint8_t *)hle_ptr(g_blob);
     saved_token = get32(b, 0);
@@ -155,6 +156,23 @@ int main(void) {
     ok("out-of-range name offset rejected", hle_d3d9fxbin_parse(b, g_blob_size, &desc) == 0);
     put32(b, 8 + 16 * 4, saved_param_name);
     ok("restored blob parses again", hle_d3d9fxbin_parse(b, g_blob_size, &desc) == 1);
+
+    /* Small CTAB with all names at offset 0: csize-8 and csize-4 must not
+     * wrap around and make a huge shader/value offset look in-bounds. Without
+     * the guard this read is out of bounds (EXC_BAD_ACCESS in the parser). */
+    uint8_t tiny[96];
+    memset(tiny, 0, sizeof tiny);
+    uint32_t *tw = (uint32_t *)tiny;
+    tw[0] = D3DXFX_TOKEN; tw[1] = 4u; tw[2] = 0u;
+    tw[3] = 0u; tw[4] = 1u; tw[5] = 0u; tw[6] = 0u;   /* 1 technique, no params */
+    tw[7] = 0u; tw[8] = 0u; tw[9] = 1u;                /* one pass */
+    tw[10] = 0u; tw[11] = 0u; tw[12] = 1u;             /* one state */
+    tw[13] = 0x92u; tw[14] = 1u; tw[15] = 0u; tw[16] = 0xFFFFFF00u;
+    ok("tiny CTAB + huge shader offset rejected",
+       hle_d3d9fxbin_parse(tiny, sizeof tiny, &desc) == 0);
+    tw[13] = 7u; tw[14] = 1u; tw[16] = 0xFFFFFF00u;    /* renderstate value offset */
+    ok("tiny CTAB + huge value offset rejected",
+       hle_d3d9fxbin_parse(tiny, sizeof tiny, &desc) == 0);
 
     g_out = hle_va(hle_alloc(4));
     g_npass = hle_va(hle_alloc(4));

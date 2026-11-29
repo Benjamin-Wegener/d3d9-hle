@@ -59,6 +59,9 @@ const uint32_t recomp_dispatch_count = 0;
 /* Exact public token values, computed independently of the assembler. */
 #define V30 0xFFFE0300u
 #define P30 0xFFFF0300u
+#define P11 0xFFFF0101u
+#define P20 0xFFFF0200u
+#define P21 0xFFFF0201u
 #define INS(op, n) ((uint32_t)(op) | ((uint32_t)(n) << 24u))
 #define REG(t, n) ((((uint32_t)(t) & 7u) << 28u) | ((((uint32_t)(t) >> 3u) & 3u) << 11u) | (uint32_t)(n))
 #define DST(t, n, m) (0x80000000u | REG(t, n) | ((uint32_t)(m) << 16u))
@@ -383,6 +386,46 @@ int main(void) {
                "ps_3_0 texture shader translates");
     }
 
+    /* ps_2_x is the documented name of the extended 2_0 profile. Its binary
+     * version token is 2,1; the assembler used to reject the documented name. */
+    {
+        uint32_t want[] = { P21, INS(0x01, 2), DST(8, 0, 0xF), SRC(2, 0), END };
+        direct_ok("ps_2_x\nmov oC0, c0\n", want,
+                  sizeof(want)/sizeof(want[0]), "ps_2_x version alias");
+    }
+
+    /* texld is the ps_2_0 spelling of D3DSIO_TEX with a sampler source;
+     * cnd is the ps_1_x three-source conditional. Both were missing as
+     * mnemonics, so the original shader test stopped at "unknown instruction".
+     * Expected words are the public opcode/register encoding, hand-written. */
+    {
+        uint32_t want[] = {
+            P20,
+            INS(0x1F, 2), 2u << 27u, REG(10, 0),
+            INS(0x1F, 2), 5u, REG(3, 0),
+            INS(0x42, 3), DST(0, 0, 0xF), SRC(3, 0), SRC(10, 0), /* texld */
+            INS(0x01, 2), DST(8, 0, 0xF), SRC(0, 0),
+            END
+        };
+        direct_ok("ps_2_0\ndcl_2d s0\ndcl_texcoord t0\n"
+                  "texld r0, t0, s0\nmov oC0, r0\n",
+                  want, sizeof(want)/sizeof(want[0]), "ps_2_0 texld tokens");
+        msl_ok(want, sizeof(want)/sizeof(want[0]), 1, "tex0.sample",
+               "ps_2_0 texld translates");
+    }
+    {
+        uint32_t want[] = {
+            P11,
+            INS(0x50, 4), DST(0, 0, 0xF), SRC(2, 3), SRC(2, 0), SRC(2, 1),
+            INS(0x01, 2), DST(8, 0, 0xF), SRC(0, 0),
+            END
+        };
+        direct_ok("ps_1_1\ncnd r0, c3, c0, c1\nmov oC0, r0\n",
+                  want, sizeof(want)/sizeof(want[0]), "ps_1_1 cnd tokens");
+        msl_ok(want, sizeof(want)/sizeof(want[0]), 1, "oC[0]",
+               "ps_1_1 cnd translates");
+    }
+
     /* 10. Errors: wrong arity, stage-invalid registers and unsupported
      *     models must all be rejected with the offending line number. */
     {
@@ -394,7 +437,9 @@ int main(void) {
             { "vs_4_0\nmov r0, r0\n",              "line 1", "unsupported model" },
             { "vs_3_0\nfrobnicate r0, r0\n",       "line 2", "unknown opcode" },
             { "vs_3_0\nmov r0, -_bogus r1\n",      "line 2", "bad source modifier" },
-            { "vs_3_0\nadd r0, v0.qqqq, r1\n",     "line 2", "bad swizzle" }
+            { "vs_3_0\nadd r0, v0.qqqq, r1\n",     "line 2", "bad swizzle" },
+            { "ps_1_4\ntexld r0, t0, s0\n",       "line 2", "texld needs ps_2_0" },
+            { "ps_2_0\ncnd r0, c3, c0, c1\n",     "line 2", "cnd needs ps_1_x" }
         };
         for (unsigned i = 0; i < sizeof(cases)/sizeof(cases[0]); i++) {
             uint32_t *w = NULL, n = 0;
@@ -436,6 +481,86 @@ int main(void) {
                   want, sizeof(want)/sizeof(want[0]), "texld flags tokens");
         msl_ok(want, sizeof(want)/sizeof(want[0]), 1, NULL,
                "texld flags translate");
+    }
+
+    /* ps.1.1 dotted version and the ps_1_x co-issue prefix "+": the second
+     * instruction carries D3DSI_COISSUE (bit 30); vs/ps_2+ reject "+". */
+    {
+        uint32_t *w = NULL, n = 0; char err[256];
+        int rc = d3dx9_assemble("ps.1.1\ntex t0\nmul r0.rgb, t0, v0\n+mov r0.a, v0\n",
+                                0, &w, &n, err, sizeof(err));
+        ok("ps.1.1 co-issue assembles", rc == 0);
+        if (rc != 0) printf("  err: %s\n", err);
+        ok("ps.1.1 version token", rc == 0 && n > 0 && w[0] == 0xFFFF0101u);
+        int seen_co = 0, seen_plain = 0;
+        for (uint32_t i = 1; rc == 0 && i + 1 < n; ) {
+            uint32_t op = w[i] & 0xFFFFu, len = (w[i] >> 24) & 0xFu;
+            if (op == 0x01u) { if (w[i] & 0x40000000u) seen_co++; }
+            if (op == 0x05u && !(w[i] & 0x40000000u)) seen_plain++;
+            i += 1 + len;
+        }
+        ok("co-issue bit on +mov only", seen_co == 1 && seen_plain == 1);
+        if (rc == 0) msl_ok(w, n, 1, NULL, "co-issue translates");
+        free(w);
+        w = NULL;
+        rc = d3dx9_assemble("ps_2_0\n+mov r0, c0\n", 0, &w, &n, err, sizeof(err));
+        ok("co-issue rejected outside ps_1_x", rc != 0);
+        free(w);
+        w = NULL;
+        rc = d3dx9_assemble("ps_1_1\nfoo r0, v0\n", 0, &w, &n, err, sizeof(err));
+        ok("asm error names the line text", rc != 0 && strstr(err, "foo r0, v0") != NULL);
+        free(w);
+    }
+
+    /* Source modifiers in assembly syntax: modifier before the swizzle
+     * (t0_bias.a), _bx2 = D3DSPSM_SIGN (signed scaling 2*(x-0.5)), 1- = COMP. */
+    {
+        uint32_t *w = NULL, n = 0; char err[256];
+        int rc = d3dx9_assemble("ps.1.1\ndef c0, 0,0,0,0\ntex t0\nmov r0.rgb, c0\n+mov r0.a, t0_bias.a\n",
+                                0, &w, &n, err, sizeof(err));
+        ok("modifier before swizzle assembles", rc == 0);
+        if (rc != 0) printf("  err: %s\n", err);
+        /* last instruction: +mov r0.a, t0_bias.a -> src token mod 2, swizzle .aaaa */
+        if (rc == 0 && n >= 4) {
+            uint32_t src = w[n - 2];
+            ok("t0_bias.a modifier = bias", ((src >> 24) & 0xFu) == 2u);
+            ok("t0_bias.a swizzle = aaaa", ((src >> 16) & 0xFFu) == 0xFFu);
+        }
+        free(w); w = NULL;
+        rc = d3dx9_assemble("ps.1.1\ntex t0\nmul r0, t0_bx2, 1-v0\n", 0, &w, &n, err, sizeof(err));
+        ok("_bx2 and 1- assemble", rc == 0);
+        if (rc != 0) printf("  err: %s\n", err);
+        if (rc == 0 && n >= 5) {
+            ok("_bx2 = D3DSPSM_SIGN", ((w[n - 3] >> 24) & 0xFu) == 4u);
+            ok("1- = D3DSPSM_COMP", ((w[n - 2] >> 24) & 0xFu) == 6u);
+            msl_ok(w, n, 1, "(2.0f * (", "_bx2 translates to 2*(x-0.5)");
+        }
+        free(w);
+    }
+
+    /* Partial source swizzles followed by more operands, and instruction
+     * modifiers on the mnemonic (result shift + saturate) in ps_1_x. */
+    {
+        uint32_t *w = NULL, n = 0; char err[256];
+        int rc = d3dx9_assemble("ps.1.1\nadd_x4_sat r1.a, v0.a, -r1.b\n", 0, &w, &n, err, sizeof(err));
+        ok("partial swizzle before comma", rc == 0);
+        if (rc != 0) printf("  err: %s\n", err);
+        if (rc == 0 && n >= 5) {
+            uint32_t d = w[2];
+            ok("_x4 shift in dst token", ((d >> 24) & 0xFu) == 2u);
+            ok("_sat in dst token", ((d >> 20) & 0xFu) == 1u);
+            ok("v0.a swizzle", ((w[3] >> 16) & 0xFFu) == 0xFFu);
+            ok("-r1.b neg + swizzle", ((w[4] >> 24) & 0xFu) == 1u && ((w[4] >> 16) & 0xFFu) == 0xAAu);
+            msl_ok(w, n, 1, "* float(4.0f)", "_x4 translates to *4");
+        }
+        free(w); w = NULL;
+        rc = d3dx9_assemble("ps.1.1\nmul_d2 r0, v0, v1\n", 0, &w, &n, err, sizeof(err));
+        ok("_d2 assembles", rc == 0 && n >= 3 && ((w[2] >> 24) & 0xFu) == 15u);
+        if (rc == 0) msl_ok(w, n, 1, "/ float(2.0f)", "_d2 translates to /2");
+        free(w); w = NULL;
+        rc = d3dx9_assemble("ps.1.1\nmov r0.a, v0.q\n", 0, &w, &n, err, sizeof(err));
+        ok("bad swizzle letter still rejected", rc != 0);
+        free(w);
     }
 
     printf(fails ? "\n%d FAILED\n" : "\nALL OK\n", fails);

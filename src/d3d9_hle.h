@@ -590,7 +590,8 @@ typedef struct {
                           uint32_t index_count, void *pipe, void *vb, void *ib, uint32_t stride);
     void  (*set_render_state)(uint32_t blend_enable, uint32_t src_blend, uint32_t dst_blend,
                               uint32_t z_enable, uint32_t z_write, uint32_t z_func,
-                              uint32_t cull_mode, uint32_t scissor_enable, const int32_t scissor[4]);
+                              uint32_t cull_mode, uint32_t scissor_enable, const int32_t scissor[4],
+                              uint32_t color_write_mask);
     /* Shader resources: vertex declaration, F/I/B constants and samplers. */
     void  (*set_vertex_decl)(const D3DVERTEXELEMENT9 *elements, uint32_t count);
     void  (*set_shader_constants)(const float *vsf, const int32_t *vsi, const uint32_t *vsb,
@@ -617,6 +618,21 @@ typedef struct {
     int   (*query_issue)(void *query, uint32_t flags);
     int   (*query_get_data)(void *query, void *out, uint32_t size, uint32_t flags);
     void  (*query_destroy)(void *query);
+    /* Depth-stencil attachment. Fields are appended so older positional
+     * initializers (headless selftests) keep working with NULL entries. */
+    void  (*set_depth_format)(uint32_t d3dfmt);  /* implicit/device format */
+    void *(*create_depth_surface)(uint32_t w, uint32_t h, uint32_t d3dfmt);
+    void  (*set_depth_surface)(void *ds);        /* NULL = implicit surface */
+    void  (*destroy_depth_surface)(void *ds);
+    /* D3D9 stencil render states, pushed before each draw. */
+    void  (*set_stencil_state)(uint32_t enable, uint32_t func, uint32_t ref,
+                               uint32_t mask, uint32_t write_mask,
+                               uint32_t fail, uint32_t zfail, uint32_t pass,
+                               uint32_t two_sided, uint32_t ccw_func,
+                               uint32_t ccw_fail, uint32_t ccw_zfail,
+                               uint32_t ccw_pass);
+    void  (*set_vsync)(int enabled);     /* CAMetalLayer displaySyncEnabled */
+    void  (*set_blend_op)(uint32_t op);  /* D3DRS_BLENDOP, D3DBLENDOP_* */
 } d3d9_gpu_ops_t;
 
 extern const d3d9_gpu_ops_t *hle_d3d9_gpu;
@@ -627,5 +643,13 @@ extern const win32hle_shim win32hle_d3d9[];
 
 /* Backend Metal enable (macOS) */
 int hle_d3d9_metal_enable(void);
+
+
+/* Every D3D9 error return is reported with its source line, the first times
+ * and then at powers of two, so a missing picture always leaves a line in
+ * the log that names the check that refused the call. */
+void hle_d3d9_set_current_mode(uint32_t w, uint32_t h);   /* fullscreen device size */
+void hle_d3d9_fail_log(const char *fn, const char *file, int line, uint32_t code);
+#define FAIL_RET(code, n) do { hle_d3d9_fail_log(__func__, __FILE__, __LINE__, (uint32_t)(code)); RET((code), (n)); } while (0)
 
 #endif /* WIN32HLE_D3D9_HLE_H */

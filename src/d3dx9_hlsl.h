@@ -95,5 +95,7 @@ int  hle_vkd3d_dxbc_available(void);
 
 /* Returns 1 if libvkd3d-shader can be loaded, 0 otherwise. */
 int hle_vkd3d_available(void);
+/* Number of real libvkd3d compile calls in this process (cache diagnostics). */
+unsigned hle_vkd3d_compile_calls(void);
 
 #endif /* WIN32HLE_D3DX9_HLSL_H */

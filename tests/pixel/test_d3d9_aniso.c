@@ -55,7 +55,8 @@ int main(void) {
     v[0]=qv(-0.5f, 0.5f,0,0); v[1]=qv(0.5f, 0.5f,1,0);
     v[2]=qv(-0.5f,-0.5f,0,1); v[3]=qv(0.5f,-0.5f,1,1);
     call("IDirect3DVertexBuffer9::Unlock",1,(uint32_t[]){*pvb});
-    call("IDirect3DDevice9::SetStreamSource",5,(uint32_t[]){dev,0,*pvb,0,sz});
+    /* Stride is bytes per vertex, not the size of the whole buffer. */
+    call("IDirect3DDevice9::SetStreamSource",5,(uint32_t[]){dev,0,*pvb,0,sizeof(V)});
     call("IDirect3DDevice9::SetFVF",2,(uint32_t[]){dev,0});
     call("IDirect3DDevice9::SetSamplerState",4,(uint32_t[]){dev,0,7,0}); /* MIPFILTER NONE */
 

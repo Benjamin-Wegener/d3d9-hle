@@ -27,6 +27,12 @@ extern "C" {
  * Returns:
  *   0 on success, negative value on error.
  */
+/* Public D3D9 pairing rule: vs_3_0/ps_3_0 may only be used together, never
+ * mixed with another shader version or with the fixed-function pipeline
+ * (major 0). Returns 1 for a legal pair, 0 with a log message otherwise. */
+int d3d9_shader_pair_valid(uint32_t vs_major, uint32_t ps_major,
+                           char *err_msg, size_t err_max);
+
 int d3d9_translate_shader_to_msl(const uint32_t *tokens,
                                 uint32_t token_count,
                                 int is_pixel_shader,

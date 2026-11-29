@@ -12,6 +12,7 @@
  * parser (d3dx9_fxbin / 9b20a12) is not read or used.
  */
 #include <stdint.h>
+#include "d3d9_hle.h"
 #include <stdlib.h>
 #include <string.h>
 #include <stdio.h>
@@ -101,7 +102,7 @@ void s_D3DXGetShaderSize(void) {               /* (const DWORD *pFunction) -> SI
 void s_D3DXFindShaderComment(void) {           /* (pFunction, FourCC, ppData, pSize) -> HRESULT */
     uint32_t pf = A32(0), fourcc = A32(1), ppdata = A32(2), psize = A32(3);
     uint32_t n, i;
-    if (!pf || !ppdata || !psize) RET(D3DERR_INVALIDCALL, 4);
+    if (!pf || !ppdata || !psize) FAIL_RET(D3DERR_INVALIDCALL, 4);
     MEM32(ppdata) = 0u;
     MEM32(psize) = 0u;
     n = shader_dwords(pf);
@@ -118,7 +119,7 @@ void s_D3DXFindShaderComment(void) {           /* (pFunction, FourCC, ppData, pS
         }
         i += len;
     }
-    RET(E_FAIL, 4);
+    FAIL_RET(E_FAIL, 4);
 }
 
 /* The ID3DXConstantTable of the shader whose tokens are at guest address `pf`
@@ -171,7 +172,7 @@ uint32_t d3dx9_consttable_from_shader(uint32_t pf, uint32_t *hr) {
 
 void s_D3DXGetShaderConstantTable(void) {      /* (pFunction, ppTable) -> HRESULT */
     uint32_t pf = A32(0), pp = A32(1), hr;
-    if (!pf || !pp) RET(D3DERR_INVALIDCALL, 2);
+    if (!pf || !pp) FAIL_RET(D3DERR_INVALIDCALL, 2);
     MEM32(pp) = 0u;
     MEM32(pp) = d3dx9_consttable_from_shader(pf, &hr);
     RET(hr, 2);
@@ -190,12 +191,16 @@ static void ct_get_buffer_size(void) {
     RET(ct ? ct->table_bytes : 0u, 1);
 }
 
+void hle_d3dx9fx_ct_forget(uint32_t ct);   /* d3dx9_effect.c */
+/* Without the effect layer linked there is no lookup cache to drop. */
+__attribute__((weak)) void hle_d3dx9fx_ct_forget(uint32_t ct) { (void)ct; }
 /* Release the payload copy with the object. */
 static void ct_release(void) {
     uint32_t self = A32(0), n = --MEM32(self + 4);
     ct_state_t *ct = CT(self);
     if (!n) {
         if (ct && ct->buffer) hle_free(hle_ptr(ct->buffer));
+        hle_d3dx9fx_ct_forget(self);    /* the effect layer caches lookups by address */
         hle_com_free(self);
     }
     RET(n, 1);
@@ -206,7 +211,7 @@ static void ct_get_desc(void) {                /* (this, D3DXCONSTANTTABLE_DESC*
     ct_state_t *ct = CT(A32(0));
     D3DXSHADER_CONSTANTTABLE *t = ct_header(ct);
     D3DXCONSTANTTABLE_DESC d;
-    if (!t || !desc) RET(D3DERR_INVALIDCALL, 2);
+    if (!t || !desc) FAIL_RET(D3DERR_INVALIDCALL, 2);
     memset(&d, 0, sizeof d);
     d.Creator = ct_off(ct, t->Creator, 1u);
     d.Version = t->Version;
@@ -222,13 +227,13 @@ static void ct_get_constant_desc(void) {       /* (this, h, D3DXCONSTANT_DESC*, 
     D3DXCONSTANT_DESC d;
     D3DXSHADER_TYPEINFO ti;
     uint32_t tiva;
-    if (!c || !desc || !pcount) RET(D3DERR_INVALIDCALL, 4);
+    if (!c || !desc || !pcount) FAIL_RET(D3DERR_INVALIDCALL, 4);
     tiva = ct_off(ct, c->TypeInfo, (uint32_t)sizeof ti);
-    if (!tiva) RET(D3DERR_INVALIDCALL, 4);
+    if (!tiva) FAIL_RET(D3DERR_INVALIDCALL, 4);
     memcpy(&ti, hle_ptr(tiva), sizeof ti);
     memset(&d, 0, sizeof d);
     d.Name = ct_off(ct, c->Name, 1u);
-    if (!d.Name) RET(D3DERR_INVALIDCALL, 4);
+    if (!d.Name) FAIL_RET(D3DERR_INVALIDCALL, 4);
     d.RegisterSet = c->RegisterSet;
     d.RegisterIndex = c->RegisterIndex;
     d.RegisterCount = c->RegisterCount;
@@ -313,7 +318,7 @@ static uint32_t ct_set_dev(ct_state_t *ct, uint32_t dev, uint32_t h,
 static void ct_set_defaults(void) {
     uint32_t self = A32(0), dev = A32(1);
     ct_state_t *ct = CT(self);
-    if (!ct || !dev || !ct_header(ct)) RET(D3DERR_INVALIDCALL, 2);
+    if (!ct || !dev || !ct_header(ct)) FAIL_RET(D3DERR_INVALIDCALL, 2);
 
     for (uint32_t i = 1u; i <= ct->count; i++) {
         D3DXSHADER_CONSTANTINFO *c = ct_record(ct, i);
@@ -355,7 +360,7 @@ static void ct_set_value(void) {              /* (this, device, h, pData, Bytes)
     D3DXSHADER_TYPEINFO ti;
     uint32_t tiva = c ? ct_off(ct, c->TypeInfo, (uint32_t)sizeof ti) : 0u;
     int kind;
-    if (!c || !dev || !data || !nbytes || !tiva) RET(D3DERR_INVALIDCALL, 5);
+    if (!c || !dev || !data || !nbytes || !tiva) FAIL_RET(D3DERR_INVALIDCALL, 5);
     memcpy(&ti, hle_ptr(tiva), sizeof ti);
     kind = ti.Type == D3DXPT_BOOL ? 2u : ti.Type == D3DXPT_INT ? 1u : 0u;
     RET(ct_set_dev(ct, dev, h, (const uint8_t *)hle_ptr(data), nbytes, kind, c->RegisterCount), 5);
@@ -366,7 +371,7 @@ static void ct_set_bool(void) {
 }
 static void ct_set_bool_array(void) {
     uint32_t n = A32(4);
-    if (!n || n > 256u || !A32(3)) RET(D3DERR_INVALIDCALL, 5);
+    if (!n || n > 256u || !A32(3)) FAIL_RET(D3DERR_INVALIDCALL, 5);
     RET(ct_set_dev(CT(A32(0)), A32(1), A32(2), (const uint8_t *)hle_ptr(A32(3)), n * 4u, 2, n), 5);
 }
 static void ct_set_int(void) {
@@ -375,7 +380,7 @@ static void ct_set_int(void) {
 }
 static void ct_set_int_array(void) {
     uint32_t n = A32(4);
-    if (!n || n > 256u || !A32(3)) RET(D3DERR_INVALIDCALL, 5);
+    if (!n || n > 256u || !A32(3)) FAIL_RET(D3DERR_INVALIDCALL, 5);
     RET(ct_set_dev(CT(A32(0)), A32(1), A32(2), (const uint8_t *)hle_ptr(A32(3)), n * 16u, 1, n), 5);
 }
 static void ct_set_float(void) {
@@ -387,7 +392,7 @@ static void ct_set_float(void) {
 }
 static void ct_set_float_array(void) {
     uint32_t n = A32(4);
-    if (!n || n > 256u || !A32(3)) RET(D3DERR_INVALIDCALL, 5);
+    if (!n || n > 256u || !A32(3)) FAIL_RET(D3DERR_INVALIDCALL, 5);
     RET(ct_set_dev(CT(A32(0)), A32(1), A32(2), (const uint8_t *)hle_ptr(A32(3)), n * 16u, 0, n), 5);
 }
 static void ct_set_vector(void) {
@@ -396,7 +401,7 @@ static void ct_set_vector(void) {
 }
 static void ct_set_vector_array(void) {
     uint32_t n = A32(4);
-    if (!n || n > 256u || !A32(3)) RET(D3DERR_INVALIDCALL, 5);
+    if (!n || n > 256u || !A32(3)) FAIL_RET(D3DERR_INVALIDCALL, 5);
     RET(ct_set_dev(CT(A32(0)), A32(1), A32(2),
                    (const uint8_t *)hle_ptr(A32(3)), n * 16u, 0, n), 5);
 }
@@ -406,7 +411,7 @@ static void ct_set_matrix(void) {
 }
 static void ct_set_matrix_array(void) {
     uint32_t n = A32(4);
-    if (!n || n > 64u || !A32(3)) RET(D3DERR_INVALIDCALL, 5);
+    if (!n || n > 64u || !A32(3)) FAIL_RET(D3DERR_INVALIDCALL, 5);
     RET(ct_set_dev(CT(A32(0)), A32(1), A32(2),
                    (const uint8_t *)hle_ptr(A32(3)), n * 64u, 0, n * 4u), 5);
 }
@@ -431,15 +436,15 @@ static void ct_set_matrix_pointer_array(void) {
 }
 static void ct_set_matrix_transpose(void) {
     uint8_t m[64];
-    if (!A32(3)) RET(D3DERR_INVALIDCALL, 4);
+    if (!A32(3)) FAIL_RET(D3DERR_INVALIDCALL, 4);
     transpose64(m, (const uint8_t *)hle_ptr(A32(3)));
     RET(ct_set_dev(CT(A32(0)), A32(1), A32(2), m, 64u, 0, 4u), 4);
 }
 static void ct_set_matrix_transpose_array(void) {
     uint32_t n = A32(4);
-    if (!n || n > 64u || !A32(3)) RET(D3DERR_INVALIDCALL, 5);
+    if (!n || n > 64u || !A32(3)) FAIL_RET(D3DERR_INVALIDCALL, 5);
     uint8_t *buf = (uint8_t *)malloc((size_t)n * 64u);
-    if (!buf) RET(D3DERR_OUTOFVIDEOMEMORY, 5);
+    if (!buf) FAIL_RET(D3DERR_OUTOFVIDEOMEMORY, 5);
     for (uint32_t i = 0; i < n; i++)
         transpose64(buf + i * 64u, (const uint8_t *)hle_ptr(A32(3)) + i * 64u);
     uint32_t hr = ct_set_dev(CT(A32(0)), A32(1), A32(2), buf, n * 64u, 0, n * 4u);
@@ -463,7 +468,7 @@ static void ct_QueryInterface(void) {                /* (this, riid, &out) */
     static const uint8_t iid_buffer[16] = {
         0x08,0xFB,0xA5,0x8B, 0x95,0x51, 0xE2,0x40, 0xAC,0x58, 0x0D,0x98,0x9C,0x3A,0x01,0x02 };
     uint32_t self = A32(0), riid = A32(1), ppv = A32(2);
-    if (!ppv) RET(D3DERR_INVALIDCALL, 3);
+    if (!ppv) FAIL_RET(D3DERR_INVALIDCALL, 3);
     MEM32(ppv) = 0;
     const uint8_t *iid = riid ? (const uint8_t *)hle_ptr(riid) : NULL;
     if (!iid || (memcmp(iid, iid_unknown, 16) && memcmp(iid, iid_ct, 16) && memcmp(iid, iid_buffer, 16))) {

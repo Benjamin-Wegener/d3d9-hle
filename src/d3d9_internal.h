@@ -16,6 +16,7 @@
 #include "d3d9_format.h"
 #include "d3d9_shader.h"
 #include "d3d9_metal.h"
+#include "d3d9_vsync.h"
 
 #define T(...) do { if (d3d9_trace()) fprintf(stderr, "[d3d9] " __VA_ARGS__); } while (0)
 static inline int d3d9_trace(void) {
@@ -138,12 +139,15 @@ typedef struct {
     uint32_t    focus_window;
     uint32_t    behavior_flags;
     D3DPRESENT_PARAMETERS pp;
+    uint64_t    vsync_next_ns;      /* presentation schedule (all paths share it) */
+    uint64_t    vsync_period_ns;    /* 0 = D3DPRESENT_INTERVAL_IMMEDIATE */
 
     /* Operational state (D3D9 device-loss states): OK while the device can be
      * presented to, LOST after a loss, NOT_RESET while a reset is pending. */
     uint32_t    device_state;
     uint32_t    implicit_rt;         /* device-created back buffer (D3DPOOL_DEFAULT) */
     uint32_t    implicit_ds;         /* device-created depth stencil (D3DPOOL_DEFAULT) */
+    uint32_t    ds_has_stencil;      /* bound depth format really has 8 stencil bits */
 
     /* State */
     D3DVIEWPORT9 viewport;
@@ -217,6 +221,7 @@ typedef struct {
     uint32_t    pixels_va;
     int         locked;
     void       *gpu_rt;             /* Metal render target for RT surfaces */
+    void       *gpu_ds;             /* Metal depth-stencil texture for DS surfaces */
     uint32_t    msaa_samples;       /* 0 = normal RT, 2/4 = multisample RT */
     void       *parent_tex;         /* pointer to d3d9_texture_ctx_t if part of texture */
     uint32_t    level;              /* mip level in parent texture */
@@ -366,6 +371,8 @@ typedef struct {
     uint32_t    self;
     uint32_t    device;
     D3DPRESENT_PARAMETERS pp;
+    uint64_t    vsync_next_ns;
+    uint64_t    vsync_period_ns;
     uint32_t    backbuffer;   /* guest IDirect3DSurface9 pointer for this swapchain */
     uint8_t     gamma_ramp[D3D9_GAMMARAMP_BYTES];
 } d3d9_swapchain_ctx_t;
@@ -374,6 +381,7 @@ void init_d3d9_vtables(void);
 void fill_device_caps(D3DCAPS9 *c);
 void d9_QueryInterface(void);
 void d9_CreateDevice(void);
+void resize_surface_internal(uint32_t surf, uint32_t w, uint32_t h, uint32_t fmt);
 uint32_t create_surface_internal(d3d9_device_ctx_t *dev, uint32_t w, uint32_t h, uint32_t fmt, uint32_t usage, uint32_t pool);
 uint32_t create_swapchain_internal(d3d9_device_ctx_t *dev);
 
@@ -609,8 +617,23 @@ int  sb9_begin_record(d3d9_device_ctx_t *dev);
 d3d9_sb_ctx_t *sb9_end_record(d3d9_device_ctx_t *dev);
 void sb9_abort_record(d3d9_device_ctx_t *dev);
 
-/* Push the device's full state to the GPU backend (used after StateBlock::Apply). */
+/* Push the device's per-stage state to the GPU backend (used after
+ * StateBlock::Apply). Sampler states are intentionally not included: the
+ * Metal backend has one global sampler, so a bulk push of all stages would
+ * clobber it with the last stage's defaults. */
 void d3d9_device_push_backend(const d3d9_device_ctx_t *ctx);
+
+/* Observability for the redundant-state fast path. A setter that stores the
+ * value already present is counted as skipped; a real change as written. The
+ * counters are process-wide and are used by tests, not by the D3D9 API. */
+typedef struct {
+    uint64_t rs_skipped, rs_written;
+    uint64_t tss_skipped, tss_written;
+    uint64_t samp_skipped, samp_written;
+    uint64_t tex_skipped, tex_written;
+} d3d9_state_cache_counters_t;
+const d3d9_state_cache_counters_t *d3d9_state_cache_counters(void);
+void d3d9_state_cache_reset(void);
 
 void sc9_Release(void);
 void sc9_Present(void);

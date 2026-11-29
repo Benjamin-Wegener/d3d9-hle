@@ -13,6 +13,7 @@
  */
 #define _GNU_SOURCE
 #include <stdint.h>
+#include "d3d9_hle.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -232,6 +233,9 @@ static const optab_t kOps[] = {
     { "texcoord", SIO_TEXCOORD, 1, 0 },
     { "texkill", SIO_TEXKILL, 1, 0 },
     { "tex", SIO_TEX, 1, 0 },
+    /* texld is the ps_2_0+ spelling of the public D3DSIO_TEX opcode with two
+     * sources (destination, coordinates, sampler). arity() picks the count. */
+    { "texld", SIO_TEX, 1, 2 },
     { "texbem", SIO_TEXBEM, 1, 1 },
     { "texbeml", SIO_TEXBEML, 1, 1 },
     { "texreg2ar", SIO_TEXREG2AR, 1, 1 },
@@ -249,6 +253,8 @@ static const optab_t kOps[] = {
     { "texdp3", SIO_TEXDP3, 1, 1 },
     { "texm3x3", SIO_TEXM3x3, 1, 1 },
     { "texdepth", SIO_TEXDEPTH, 1, 0 },
+    /* cnd exists only in ps_1_1..ps_1_4 (public D3DSIO_CND opcode). */
+    { "cnd", SIO_CND, 1, 3 },
     { "cmp", SIO_CMP, 1, 3 },
     { "bem", SIO_BEM, 1, 2 },
     { "dp2add", SIO_DP2ADD, 1, 3 },
@@ -422,7 +428,15 @@ static int swizzle(asm_t *a, cur_t *c, uint32_t *out) {
         case 'y': case 'g': v = 1; break;
         case 'z': case 'b': v = 2; break;
         case 'w': case 'a': v = 3; break;
-        default: return fail(a, "invalid swizzle component '%c'", *c->p);
+        default: v = -1; break;
+        }
+        if (v < 0) {
+            /* A swizzle ends at the first non-component character
+             * (",", ";", "_", whitespace); a letter there is an error. */
+            if ((*c->p >= 'a' && *c->p <= 'z') || (*c->p >= 'A' && *c->p <= 'Z') ||
+                (*c->p >= '0' && *c->p <= '9'))
+                return fail(a, "invalid swizzle component '%c'", *c->p);
+            break;
         }
         comps[n++] = v; c->p++;
     }
@@ -463,7 +477,9 @@ static int srcmod_value(const char *s) {
         { "bias",  2u }, { "biasneg", 3u }, { "sign", 4u },
         { "signneg", 5u }, { "comp", 6u }, { "x2", 7u },
         { "x2neg", 8u }, { "dz", 9u }, { "dw", 10u },
-        { "abs", 11u }, { "absneg", 12u }, { "not", 13u }
+        { "abs", 11u }, { "absneg", 12u }, { "not", 13u },
+        /* Assembly spellings of the same modifiers (ps_1_x docs). */
+        { "bx2", 4u }, { "db", 9u }, { "da", 10u }
     };
     for (unsigned i = 0; i < sizeof(t)/sizeof(t[0]); i++)
         if (!strcmp(s, t[i].n)) return (int)t[i].v;
@@ -491,34 +507,45 @@ static int parse_dst(asm_t *a, cur_t *c, uint32_t *tok) {
     return 0;
 }
 
+/* "_name" source modifier at the cursor; 0 if none, -1 on error. */
+static int src_modifier(asm_t *a, cur_t *c, uint32_t *mod) {
+    char name[24];
+    ws(c);
+    if (*c->p != '_') return 0;
+    c->p++;
+    if (ident(c, name, sizeof(name)) != 0) return fail(a, "stray _ after source operand");
+    int mv = srcmod_value(name);
+    if (mv < 0) return fail(a, "unknown source modifier _%s", name);
+    *mod = (uint32_t)mv;
+    return 1;
+}
+
 static int parse_src(asm_t *a, cur_t *c, uint32_t *tok) {
     uint32_t type, num = 0, sw, mod = 0;
-    int neg = 0;
+    int neg = 0, comp = 0, r;
     ws(c);
     if (*c->p == '-') { neg = 1; c->p++; ws(c); }
+    /* "1-r0" is the complement modifier (D3DSPSM_COMP). */
+    if (c->p[0] == '1' && c->p[1] == '-') { comp = 1; c->p += 2; ws(c); }
     if (reg(a, c, &type, &num) != 0) return -1;
     int rel = relative(a, c, &num);
+    /* Assembly syntax puts the modifier before the swizzle (t0_bias.a);
+     * the swizzle-first order is accepted as well. */
+    if ((r = src_modifier(a, c, &mod)) < 0) return -1;
     if (swizzle(a, c, &sw) != 0) return -1;
-    ws(c);
-    if (*c->p == '_') {
-        char name[24];
-        c->p++;
-        if (ident(c, name, sizeof(name)) == 0) {
-            int mv = srcmod_value(name);
-            if (mv >= 0) {
-                mod = (uint32_t)mv;
-                /* A leading '-' combined with a modifier has dedicated
-                 * encodings in the public enum (neg = 1). */
-                if (neg) {
-                    if (mod == 2u) mod = 3u;       /* biasneg */
-                    else if (mod == 4u) mod = 5u;  /* signneg */
-                    else if (mod == 7u) mod = 8u;  /* x2neg */
-                    else if (mod == 11u) mod = 12u;/* absneg */
-                    else return fail(a, "modifier cannot be combined with -");
-                    neg = 0;
-                }
-            } else return fail(a, "unknown source modifier _%s", name);
-        } else return fail(a, "stray _ after source operand");
+    if (!r && (r = src_modifier(a, c, &mod)) < 0) return -1;
+    if (comp) {
+        if (r || neg) return fail(a, "1- cannot be combined with another modifier");
+        mod = 6u;
+    } else if (r && neg) {
+        /* A leading '-' combined with a modifier has dedicated
+         * encodings in the public enum. */
+        if (mod == 2u) mod = 3u;       /* biasneg */
+        else if (mod == 4u) mod = 5u;  /* signneg (-_bx2) */
+        else if (mod == 7u) mod = 8u;  /* x2neg */
+        else if (mod == 11u) mod = 12u;/* absneg */
+        else return fail(a, "modifier cannot be combined with -");
+        neg = 0;
     }
     if (neg) mod = 1u; /* D3DSPSM_NEG */
     *tok = reg_token(type, num) | (sw << SWIZZLE_SHIFT) | (mod << SRCMOD_SHIFT);
@@ -611,8 +638,17 @@ static int assemble_line(asm_t *a, cur_t *c) {
     uint32_t ops[8];
     int nops = 0;
 
+    int coissue = 0;
     ws(c);
     if (!*c->p) return 0;
+    /* ps_1_x co-issue: "+op ..." pairs this instruction with the previous
+     * one (D3DSI_COISSUE, bit 30 of the instruction token). */
+    if (*c->p == '+') {
+        if (!(a->ps && a->maj == 1)) return fail(a, "co-issue (+) is only valid in ps_1_x");
+        coissue = 1;
+        c->p++;
+        ws(c);
+    }
 
     if (ident(c, mnem, sizeof(mnem)) != 0) return fail(a, "expected instruction");
 
@@ -635,6 +671,28 @@ static int assemble_line(asm_t *a, cur_t *c) {
     }
 
     o = find_op(mnem);
+    /* Instruction modifiers in assembly syntax (mul_x4_sat, dp3_d2, mov_pp):
+     * result shift and saturate/partial-precision/centroid go into the
+     * destination token. They are stripped here and applied after parsing. */
+    uint32_t ishift = 0, idmod = 0;
+    if (!o) {
+        char *u;
+        while ((u = strrchr(mnem, '_')) != NULL) {
+            const char *sfx = u + 1;
+            if      (!strcmp(sfx, "x2")) ishift = 1u;
+            else if (!strcmp(sfx, "x4")) ishift = 2u;
+            else if (!strcmp(sfx, "x8")) ishift = 3u;
+            else if (!strcmp(sfx, "d2")) ishift = 15u;
+            else if (!strcmp(sfx, "d4")) ishift = 14u;
+            else if (!strcmp(sfx, "d8")) ishift = 13u;
+            else if (!strcmp(sfx, "sat")) idmod |= 1u;
+            else if (!strcmp(sfx, "pp")) idmod |= 2u;
+            else if (!strcmp(sfx, "centroid")) idmod |= 4u;
+            else break;
+            *u = '\0';
+        }
+        o = find_op(mnem);
+    }
     if (!o) {
         /* ifc_ge / breakc_lt are the base opcode plus a comparison suffix. */
         const char *u = strchr(mnem, '_');
@@ -649,6 +707,15 @@ static int assemble_line(asm_t *a, cur_t *c) {
         }
     }
     if (!o) return fail(a, "unknown instruction %s", mnem);
+    /* Mnemonic spellings are version-specific even when they share the public
+     * opcode: texld is the two-source spelling from ps_2_0 on, cnd the
+     * three-source conditional of ps_1_x. Rejecting them here keeps the
+     * assembler from emitting bytecode the shader translator must refuse. */
+    if (!strcmp(mnem, "texld") && !(a->ps && a->maj >= 2))
+        return fail(a, "texld requires ps_2_0 or later");
+    if (!strcmp(mnem, "cnd") &&
+        !(a->ps && a->maj == 1 && a->min >= 1 && a->min <= 4))
+        return fail(a, "cnd requires ps_1_1..ps_1_4");
     ndst = o->ndst; nsrc = o->nsrc;
     arity(a, o->op, &ndst, &nsrc);
 
@@ -676,8 +743,12 @@ static int assemble_line(asm_t *a, cur_t *c) {
     }
     for (int i = 0; i < ndst; i++) {
         if (parse_dst(a, c, &tmp) != 0) return -1;
+        tmp |= (idmod << DSTMOD_SHIFT) | (ishift << 24u);
         ops[nops++] = tmp;
     }
+    if ((ishift || idmod) && !ndst) return fail(a, "instruction modifier on %s without a destination", mnem);
+    if (ishift && !(a->ps && a->maj == 1))
+        return fail(a, "result shift (_x2/_d2...) is only valid in ps_1_x");
     for (int i = 0; i < nsrc; i++) {
         if (parse_src(a, c, &tmp) != 0) return -1;
         ops[nops++] = tmp;
@@ -692,6 +763,7 @@ static int assemble_line(asm_t *a, cur_t *c) {
         return fail(a, "unexpected text at end of instruction: %s", c->p);
 
     inst |= (uint32_t)nops << INSTLEN_SHIFT;
+    if (coissue) inst |= 0x40000000u;          /* D3DSI_COISSUE */
     if (emit(a, inst) != 0) return -1;
     for (int i = 0; i < nops; i++)
         if (emit(a, ops[i]) != 0) return -1;
@@ -704,9 +776,21 @@ static int parse_version(asm_t *a, cur_t *c) {
     int is_ps;
     unsigned maj, min;
     if (ident(c, name, sizeof(name)) != 0) return fail(a, "missing version directive");
+    /* The dotted spelling ps.1.1 / vs.1.1 is the same directive as ps_1_1. */
+    if ((!strcmp(name, "ps") || !strcmp(name, "vs")) && *c->p == '.') {
+        size_t k = 2;
+        while (k + 1 < sizeof(name) && (*c->p == '.' || (*c->p >= '0' && *c->p <= '9'))) {
+            name[k++] = (*c->p == '.') ? '_' : *c->p;
+            c->p++;
+        }
+        name[k] = '\0';
+    }
     if (name[0] == 'v' && name[1] == 's') is_ps = 0;
     else if (name[0] == 'p' && name[1] == 's') is_ps = 1;
     else return fail(a, "expected vs_x_y or ps_x_y, got %s", name);
+    /* Public D3D9 docs name the extended 2_0 profiles vs_2_x / ps_2_x;
+     * their version-token numbers are 2,1. Accept both spellings. */
+    if (!strcmp(name, "vs_2_x") || !strcmp(name, "ps_2_x")) name[5] = '1';
     if (name[2] != '_') return fail(a, "bad version %s", name);
     {
         const char *p = name + 3;
@@ -787,7 +871,12 @@ int d3dx9_assemble(const char *src, uint32_t len,
                                : D3DVS_VERSION(a.maj, a.min);
                     if (emit(&a, ver) != 0) goto done;
                 } else {
-                    if (assemble_line(&a, &c) != 0) goto done;
+                    if (assemble_line(&a, &c) != 0) {
+                        size_t el = strlen(a.err);
+                        if (el + 8 < sizeof(a.err))
+                            snprintf(a.err + el, sizeof(a.err) - el, " (in \"%s\")", buf);
+                        goto done;
+                    }
                 }
             }
         }
@@ -831,7 +920,7 @@ static void asmbuf_QueryInterface(void) {            /* (this, riid, &out) */
     static const uint8_t iid_buffer[16] = {
         0x08,0xFB,0xA5,0x8B, 0x95,0x51, 0xE2,0x40, 0xAC,0x58, 0x0D,0x98,0x9C,0x3A,0x01,0x02 };
     uint32_t self = A32(0), riid = A32(1), ppv = A32(2);
-    if (!ppv) RET(D3DERR_INVALIDCALL, 3);
+    if (!ppv) FAIL_RET(D3DERR_INVALIDCALL, 3);
     MEM32(ppv) = 0;
     const uint8_t *iid = riid ? (const uint8_t *)hle_ptr(riid) : NULL;
     if (!iid || (memcmp(iid, iid_unknown, 16) && memcmp(iid, iid_buffer, 16))) {

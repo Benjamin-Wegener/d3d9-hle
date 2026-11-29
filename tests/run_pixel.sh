@@ -14,7 +14,7 @@ for t in tests/pixel/test_*.c; do
         -framework Metal -framework Foundation -framework QuartzCore -o "build/bin/$b" 2> "build/bin/$b.log"; then
     echo "BUILD FAIL $b"; cat "build/bin/$b.log"; fail=1; continue
   fi
-  out=$(/usr/bin/perl -e 'alarm shift; exec @ARGV or die' 60 "build/bin/$b" 2>&1); rc=$?
+  out=$(cd tests/pixel && /usr/bin/perl -e 'alarm shift; exec @ARGV or die' 60 "../../build/bin/$b" 2>&1); rc=$?
   if [ $rc -eq 0 ]; then echo "ok    $b"; n=$((n+1)); else echo "FAIL  $b (rc=$rc)"; echo "$out" | tail -8; fail=1; fi
 done
 echo "$n pixel tests passed"

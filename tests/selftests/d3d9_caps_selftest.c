@@ -38,10 +38,12 @@ int main(void)
     ok("PS 3.0 really translated", caps->PixelShaderVersion == D3DPS_VERSION(3, 0));
     ok("6 user clip planes really supported", caps->MaxUserClipPlanes == 6);
     ok("fullscreen gamma ramp advertised", caps->Caps2 == D3D9_CAPS2_FULLSCREENGAMMA);
+    ok("all D3DPRESENT_INTERVAL_* advertised", caps->PresentationIntervals == 0x8000000Fu);
     ok("no driver gamma calibration advertised", (caps->Caps2 & 0x00100000u) == 0);
     ok("max texture == d3d9_format/d3dx9_texture limit", caps->MaxTextureWidth == 8192);
     ok("no volume extent advertised", caps->MaxVolumeExtent == 0);
-    ok("no stencil advertised", caps->StencilCaps == 0);
+    /* Public d3d9types.h: KEEP..DECR + TWOSIDED = bits 0..8 = 0x1FF. */
+    ok("all applied stencil ops advertised (0x1FF)", caps->StencilCaps == 0x1FFu);
     ok("raster caps are ZTEST|SCISSORTEST|ANISOTROPY",
        caps->RasterCaps == (D3D9_CAPS_RASTER_ZTEST | D3D9_CAPS_RASTER_SCISSORTEST |
                             D3D9_CAPS_RASTER_ANISOTROPY));
@@ -76,6 +78,11 @@ int main(void)
     a_fmt[4] = 0; /* USAGE 0 -> texture usage path */
     a_fmt[6] = D3DFMT_DXT1;
     ok("DXT1 OK as texture", call("IDirect3D9::CheckDeviceFormat", 7, a_fmt) == D3D_OK);
+    a_fmt[5] = D3DRTYPE_CUBETEXTURE;
+    a_fmt[6] = D3DFMT_A8R8G8B8;
+    ok("A8R8G8B8 OK als Cube-Texture",
+       call("IDirect3D9::CheckDeviceFormat", 7, a_fmt) == D3D_OK);
+    a_fmt[5] = D3DRTYPE_SURFACE;
     a_fmt[4] = D3DUSAGE_RENDERTARGET;
     a_fmt[6] = D3DFMT_R16F;
     ok("R16F is an honest error", call("IDirect3D9::CheckDeviceFormat", 7, a_fmt) == D3DERR_NOTAVAILABLE);
@@ -86,29 +93,85 @@ int main(void)
     a_fmt[5] = D3DRTYPE_VOLUME; a_fmt[6] = D3DFMT_A8R8G8B8;
     ok("volume resource is an honest error",
        call("IDirect3D9::CheckDeviceFormat", 7, a_fmt) == D3DERR_NOTAVAILABLE);
+    /* ---- Depth/stencil formats: one table, independent expected values ----
+     * Expected set derived from the public D3D9 depth-format list and the
+     * Metal attachment probe: D16, D24X8, D32, D32F_LOCKABLE (no stencil) and
+     * D24S8, D24FS8 (8-bit stencil) are really creatable. D15S1/D24X4S4 are not.
+     */
+    static const uint32_t depth_ok[] = {
+        D3DFMT_D16, D3DFMT_D24X8, D3DFMT_D32,
+        D3DFMT_D32F_LOCKABLE, D3DFMT_D24S8, D3DFMT_D24FS8
+    };
+    static const uint32_t depth_bad[] = {
+        D3DFMT_D15S1, D3DFMT_D24X4S4, D3DFMT_D16_LOCKABLE,
+        D3DFMT_D32_LOCKABLE, D3DFMT_UNKNOWN, D3DFMT_A8R8G8B8
+    };
     a_fmt[4] = D3DUSAGE_DEPTHSTENCIL;
     a_fmt[5] = D3DRTYPE_SURFACE;
-    a_fmt[6] = D3DFMT_D32F_LOCKABLE;
-    ok("D32F_LOCKABLE depth surface OK (Depth32Float backend)",
-       call("IDirect3D9::CheckDeviceFormat", 7, a_fmt) == D3D_OK);
-    a_fmt[6] = D3DFMT_D24S8;
-    ok("D24S8 depth surface is an honest error (no stencil)",
+    for (size_t i = 0; i < sizeof(depth_ok) / sizeof(depth_ok[0]); i++) {
+        a_fmt[6] = depth_ok[i];
+        ok("depth surface reported OK",
+           call("IDirect3D9::CheckDeviceFormat", 7, a_fmt) == D3D_OK);
+        a_fmt[5] = D3DRTYPE_TEXTURE;
+        ok("depth-stencil texture reported OK",
+           call("IDirect3D9::CheckDeviceFormat", 7, a_fmt) == D3D_OK);
+        a_fmt[5] = D3DRTYPE_SURFACE;
+    }
+    for (size_t i = 0; i < sizeof(depth_bad) / sizeof(depth_bad[0]); i++) {
+        a_fmt[6] = depth_bad[i];
+        ok("unmappable depth format is NOTAVAILABLE",
+           call("IDirect3D9::CheckDeviceFormat", 7, a_fmt) == D3DERR_NOTAVAILABLE);
+    }
+    a_fmt[5] = D3DRTYPE_VOLUME; a_fmt[6] = D3DFMT_D24S8;
+    ok("depth volume is NOTAVAILABLE",
        call("IDirect3D9::CheckDeviceFormat", 7, a_fmt) == D3DERR_NOTAVAILABLE);
-    a_fmt[6] = D3DFMT_D16;
-    ok("D16 depth surface is an honest error",
+    a_fmt[4] |= D3DUSAGE_RENDERTARGET; a_fmt[5] = D3DRTYPE_SURFACE;
+    ok("depth+render usage is NOTAVAILABLE",
        call("IDirect3D9::CheckDeviceFormat", 7, a_fmt) == D3DERR_NOTAVAILABLE);
 
-    /* ---- CheckDepthStencilMatch: bounded to the one real depth format ---- */
+    /* QUERY_* usages must not produce false OKs. */
+    a_fmt[4] = D3DUSAGE_QUERY_FILTER; a_fmt[6] = D3DFMT_A8R8G8B8;
+    ok("QUERY_FILTER is NOTAVAILABLE",
+       call("IDirect3D9::CheckDeviceFormat", 7, a_fmt) == D3DERR_NOTAVAILABLE);
+    a_fmt[4] = D3DUSAGE_QUERY_VERTEXTEXTURE;
+    ok("QUERY_VERTEXTEXTURE is NOTAVAILABLE",
+       call("IDirect3D9::CheckDeviceFormat", 7, a_fmt) == D3DERR_NOTAVAILABLE);
+    a_fmt[4] = D3DUSAGE_QUERY_SRGBREAD;
+    ok("QUERY_SRGBREAD is NOTAVAILABLE",
+       call("IDirect3D9::CheckDeviceFormat", 7, a_fmt) == D3DERR_NOTAVAILABLE);
+    a_fmt[4] = D3DUSAGE_QUERY_POSTPIXELSHADER_BLENDING;
+    ok("QUERY_POSTPIXELSHADER_BLENDING is NOTAVAILABLE",
+       call("IDirect3D9::CheckDeviceFormat", 7, a_fmt) == D3DERR_NOTAVAILABLE);
+    a_fmt[4] = D3DUSAGE_QUERY_WRAPALL;
+    ok("QUERY_WRAPALL is NOTAVAILABLE",
+       call("IDirect3D9::CheckDeviceFormat", 7, a_fmt) == D3DERR_NOTAVAILABLE);
+    a_fmt[4] = D3DUSAGE_QUERY_SRGBWRITE;
+    ok("QUERY_SRGBWRITE is OK for BGRA8",
+       call("IDirect3D9::CheckDeviceFormat", 7, a_fmt) == D3D_OK);
+    a_fmt[5] = D3DRTYPE_CUBETEXTURE;
+    ok("QUERY_SRGBWRITE ist für Cube-Texture NOTAVAILABLE",
+       call("IDirect3D9::CheckDeviceFormat", 7, a_fmt) == D3DERR_NOTAVAILABLE);
+    a_fmt[5] = D3DRTYPE_SURFACE;
+    a_fmt[6] = D3DFMT_DXT1;
+    ok("QUERY_SRGBWRITE is NOTAVAILABLE for DXT1",
+       call("IDirect3D9::CheckDeviceFormat", 7, a_fmt) == D3DERR_NOTAVAILABLE);
+    a_fmt[2] = D3DDEVTYPE_REF; a_fmt[4] = 0; a_fmt[6] = D3DFMT_A8R8G8B8;
+    ok("non-HAL device type is NOTAVAILABLE",
+       call("IDirect3D9::CheckDeviceFormat", 7, a_fmt) == D3DERR_NOTAVAILABLE);
+    a_fmt[2] = D3DDEVTYPE_HAL;
+
+    /* ---- CheckDepthStencilMatch: same set as CheckDeviceFormat ---- */
     uint32_t a_ds[6] = { d3d9, 0, D3DDEVTYPE_HAL, D3DFMT_X8R8G8B8,
                          D3DFMT_A8R8G8B8, D3DFMT_D32F_LOCKABLE };
-    ok("D32F_LOCKABLE depth match OK",
-       call("IDirect3D9::CheckDepthStencilMatch", 6, a_ds) == D3D_OK);
-    a_ds[5] = D3DFMT_D24S8;
-    ok("D24S8 depth match is NOTAVAILABLE",
-       call("IDirect3D9::CheckDepthStencilMatch", 6, a_ds) == D3DERR_NOTAVAILABLE);
-    a_ds[5] = D3DFMT_D16;
-    ok("D16 depth match is NOTAVAILABLE",
-       call("IDirect3D9::CheckDepthStencilMatch", 6, a_ds) == D3DERR_NOTAVAILABLE);
+    for (size_t i = 0; i < sizeof(depth_ok) / sizeof(depth_ok[0]); i++) {
+        a_ds[5] = depth_ok[i];
+        ok("depth match OK", call("IDirect3D9::CheckDepthStencilMatch", 6, a_ds) == D3D_OK);
+    }
+    for (size_t i = 0; i < sizeof(depth_bad) / sizeof(depth_bad[0]); i++) {
+        a_ds[5] = depth_bad[i];
+        ok("unmappable depth match is NOTAVAILABLE",
+           call("IDirect3D9::CheckDepthStencilMatch", 6, a_ds) == D3DERR_NOTAVAILABLE);
+    }
     a_ds[1] = 1; a_ds[5] = D3DFMT_D32F_LOCKABLE;
     ok("nonzero adapter is INVALIDCALL",
        call("IDirect3D9::CheckDepthStencilMatch", 6, a_ds) == D3DERR_INVALIDCALL);
@@ -135,6 +198,66 @@ int main(void)
     a_ms[5] = 8;
     ok("8x MSAA is an honest error",
        call("IDirect3D9::CheckDeviceMultiSampleType", 7, a_ms) == D3DERR_NOTAVAILABLE);
+    a_ms[3] = D3DFMT_DXT1; a_ms[5] = 2;
+    ok("MSAA for a non-renderable format is NOTAVAILABLE",
+       call("IDirect3D9::CheckDeviceMultiSampleType", 7, a_ms) == D3DERR_NOTAVAILABLE);
+    a_ms[3] = D3DFMT_D32F_LOCKABLE;
+    ok("MSAA for the real float depth is OK",
+       call("IDirect3D9::CheckDeviceMultiSampleType", 7, a_ms) == D3D_OK);
+    a_ms[3] = D3DFMT_D24S8;
+    ok("MSAA for stencil depth is NOTAVAILABLE",
+       call("IDirect3D9::CheckDeviceMultiSampleType", 7, a_ms) == D3DERR_NOTAVAILABLE);
+
+    /* ---- CheckDeviceType / CheckDeviceFormatConversion at device start ----
+     * CheckDeviceType antwortet ehrlich für Fenster und Vollbild und für alle
+     * üblichen Backbufferformate; nur die beiden wirklich anlegbaren (BGRA8)
+     * werden bestätigt, R5G6B5/X1R5G5B5/A2R10G10B10 werden als NOTAVAILABLE
+     * gemeldet, weil der HLE kein Render Target in diesen Formaten erzeugen
+     * kann ("was nicht geht, ehrlich ablehnen").
+     */
+    uint32_t a_ct[6] = { d3d9, 0, D3DDEVTYPE_HAL, D3DFMT_X8R8G8B8,
+                         D3DFMT_X8R8G8B8, 1 };
+    ok("CheckDeviceType HAL X8R8G8B8 windowed OK",
+       call("IDirect3D9::CheckDeviceType", 6, a_ct) == D3D_OK);
+    a_ct[5] = 0;
+    ok("CheckDeviceType HAL X8R8G8B8 fullscreen OK",
+       call("IDirect3D9::CheckDeviceType", 6, a_ct) == D3D_OK);
+    a_ct[5] = 1;
+    a_ct[4] = D3DFMT_A8R8G8B8;
+    ok("CheckDeviceType HAL A8R8G8B8 windowed OK",
+       call("IDirect3D9::CheckDeviceType", 6, a_ct) == D3D_OK);
+    static const uint32_t bb_notavail[] = {
+        D3DFMT_R5G6B5, D3DFMT_X1R5G5B5, D3DFMT_A2R10G10B10
+    };
+    for (size_t i = 0; i < sizeof(bb_notavail) / sizeof(bb_notavail[0]); i++) {
+        a_ct[4] = bb_notavail[i];
+        ok("CheckDeviceType backbuffer NOTAVAILABLE",
+           call("IDirect3D9::CheckDeviceType", 6, a_ct) == D3DERR_NOTAVAILABLE);
+    }
+    a_ct[4] = D3DFMT_DXT1;
+    ok("CheckDeviceType DXT1 backbuffer NOTAVAILABLE",
+       call("IDirect3D9::CheckDeviceType", 6, a_ct) == D3DERR_NOTAVAILABLE);
+    a_ct[4] = D3DFMT_A8R8G8B8; a_ct[3] = D3DFMT_DXT1;
+    ok("CheckDeviceType DXT1 display NOTAVAILABLE",
+       call("IDirect3D9::CheckDeviceType", 6, a_ct) == D3DERR_NOTAVAILABLE);
+    a_ct[3] = D3DFMT_X8R8G8B8; a_ct[2] = D3DDEVTYPE_REF;
+    ok("CheckDeviceType REF NOTAVAILABLE",
+       call("IDirect3D9::CheckDeviceType", 6, a_ct) == D3DERR_NOTAVAILABLE);
+    a_ct[2] = D3DDEVTYPE_HAL; a_ct[1] = 1;
+    ok("CheckDeviceType bad adapter INVALIDCALL",
+       call("IDirect3D9::CheckDeviceType", 6, a_ct) == D3DERR_INVALIDCALL);
+    a_ct[1] = 0; a_ct[2] = D3DDEVTYPE_HAL; a_ct[4] = D3DFMT_X8R8G8B8; a_ct[3] = D3DFMT_X8R8G8B8;
+    a_ct[5] = 2;
+    ok("CheckDeviceType ungültiger Windowed-Flag INVALIDCALL",
+       call("IDirect3D9::CheckDeviceType", 6, a_ct) == D3DERR_INVALIDCALL);
+    a_ct[5] = 1;
+
+    uint32_t a_cv[5] = { d3d9, 0, D3DDEVTYPE_HAL, D3DFMT_X8R8G8B8, D3DFMT_A8R8G8B8 };
+    ok("CheckDeviceFormatConversion to BGRA8 OK",
+       call("IDirect3D9::CheckDeviceFormatConversion", 5, a_cv) == D3D_OK);
+    a_cv[4] = D3DFMT_D24S8;
+    ok("CheckDeviceFormatConversion to depth NOTAVAILABLE",
+       call("IDirect3D9::CheckDeviceFormatConversion", 5, a_cv) == D3DERR_NOTAVAILABLE);
 
     /* ---- Adapter modes: standard desktop resolutions ---- */
     uint32_t count = call("IDirect3D9::GetAdapterModeCount", 3,

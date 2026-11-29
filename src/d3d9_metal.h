@@ -20,10 +20,33 @@ int hle_d3d9_metal_enable(void);
 
 /* Returns 1 if Metal backend is active, 0 otherwise */
 int hle_d3d9_metal_is_active(void);
+void hle_d3d9_metal_set_vertex_streams(void *const *bufs, const uint32_t *offsets, const uint32_t *strides);
+/* Public SetStreamSource(0, vb, OffsetInBytes, Stride). Metal takes the byte
+ * offset when the vertex buffer is bound; the stride belongs to the pipeline's
+ * vertex descriptor. Neither may be folded into vertexStart/baseVertex: the
+ * D3D9 offset is a byte offset and need not be a multiple of the stride. */
+void hle_d3d9_metal_set_vertex_stream0(uint32_t offset, uint32_t stride);
+void *hle_d3d9_metal_create_rt_texture(uint32_t width, uint32_t height, uint32_t format, int is_cube, uint32_t levels);
+void *hle_d3d9_metal_texture_level_view(void *tex, uint32_t level, uint32_t face);
 
 /* Direct3D 9 Metal operations */
 int  hle_d3d9_metal_init_device(uint32_t width, uint32_t height);
 void hle_d3d9_metal_shutdown_device(void);
+
+/* Configure the real Metal depth attachment from a public D3DFMT. Must be
+ * called before init_device/BeginScene; an unsupported format is logged and
+ * leaves the previous attachment in place. */
+void hle_d3d9_metal_set_depth_format(uint32_t d3dfmt);
+void *hle_d3d9_metal_create_depth_surface(uint32_t w, uint32_t h, uint32_t d3dfmt);
+void hle_d3d9_metal_set_depth_surface(void *ds);
+void hle_d3d9_metal_destroy_depth_surface(void *ds);
+void hle_d3d9_metal_set_stencil_state(uint32_t enable, uint32_t func, uint32_t ref,
+                                      uint32_t mask, uint32_t write_mask,
+                                      uint32_t fail, uint32_t zfail, uint32_t pass,
+                                      uint32_t two_sided, uint32_t ccw_func,
+                                      uint32_t ccw_fail, uint32_t ccw_zfail,
+                                      uint32_t ccw_pass);
+void hle_d3d9_metal_set_vsync(int enabled);
 int  hle_d3d9_metal_begin_scene(void);
 int  hle_d3d9_metal_end_scene(void);
 int  hle_d3d9_metal_clear(uint32_t flags, uint32_t color, float z, uint32_t stencil);
@@ -40,6 +63,8 @@ int   hle_d3d9_metal_read_volume_texture(void *tex, int level, void *out, uint32
 void *hle_d3d9_metal_create_buffer(uint32_t size, int is_index);
 void  hle_d3d9_metal_destroy_buffer(void *buf);
 void  hle_d3d9_metal_upload_buffer(void *buf, uint32_t offset, const void *bytes, uint32_t size);
+void *hle_d3d9_metal_rename_buffer(void *buf, int fresh_snapshot);
+uint64_t hle_d3d9_metal_buffer_stats(uint64_t *copies);  /* bytes copied at bind, for d3d9_perf */
 
 /* Pipeline & Shaders */
 void *hle_d3d9_metal_create_pipeline(const char *vs_msl, const char *ps_msl);
@@ -51,7 +76,8 @@ int  hle_d3d9_metal_draw_indexed(int prim_type, uint32_t base_vertex, uint32_t s
                                  uint32_t index_count, void *pipe, void *vb, void *ib, uint32_t stride);
 void hle_d3d9_metal_set_render_state(uint32_t blend_enable, uint32_t src_blend, uint32_t dst_blend,
                                      uint32_t z_enable, uint32_t z_write, uint32_t z_func,
-                                     uint32_t cull_mode, uint32_t scissor_enable, const int32_t scissor[4]);
+                                     uint32_t cull_mode, uint32_t scissor_enable, const int32_t scissor[4],
+                                     uint32_t color_write_mask);
 void hle_d3d9_metal_set_vertex_decl(const D3DVERTEXELEMENT9 *elements, uint32_t count);
 void hle_d3d9_metal_set_shader_constants(const float *vsf, const int32_t *vsi, const uint32_t *vsb,
                                          const float *psf, const int32_t *psi, const uint32_t *psb);

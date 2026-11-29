@@ -480,7 +480,7 @@ void s_D3DXCreateRenderToEnvMap(void) {
     uint32_t hr = D3D_OK;
     if (!dev || !out) {
         fprintf(stderr, "[d3dx9] D3DXCreateRenderToEnvMap: NULL device or out\n");
-        RET(D3DERR_INVALIDCALL, 7);
+        FAIL_RET(D3DERR_INVALIDCALL, 7);
     }
     MEM32(out) = 0;
     /* Public D3DX defaults, as used by Wine's D3DXCheckTextureRequirements. */

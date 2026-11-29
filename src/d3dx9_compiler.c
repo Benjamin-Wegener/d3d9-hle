@@ -7,6 +7,7 @@
  * with 32-bit guest pointers. All stdcall ABIs match public D3DX9 signatures.
  */
 #include <stdint.h>
+#include "d3d9_hle.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -53,7 +54,7 @@ static int include_open(const char *filename, int local, const char *parent_data
     uint32_t obj = ic ? ic->include_obj : 0u;
     if (!obj) return E_FAIL;
     uint32_t vt = MEM32(obj);
-    uint32_t fn_open = MEM32(vt + 3u * 4u); /* Open is 4th method: QI,AddRef,Release,Open */
+    uint32_t fn_open = MEM32(vt + 0u * 4u); /* ID3DXInclude does NOT inherit IUnknown: Open is slot 0 */
     /* alloc guest strings/buffers */
     uint32_t g_fname = hle_guest_strdup(filename ? filename : "");
     uint32_t g_ppdata = hle_va(hle_alloc(4));
@@ -81,7 +82,7 @@ static void include_close(const void *data, size_t size, void *ctx) {
     (void)size;
     if (!obj || !data) return;
     uint32_t vt = MEM32(obj);
-    uint32_t fn_close = MEM32(vt + 4u * 4u); /* Close is 5th method */
+    uint32_t fn_close = MEM32(vt + 1u * 4u); /* Close is slot 1 */
     uint32_t args[2] = { obj, hle_va((void *)data) };
     hle_call_guest(fn_close, 2, args);
 }
@@ -121,6 +122,28 @@ static int fail_unavailable(uint32_t ppShader, uint32_t ppErr, uint32_t ppCT, in
     return (int)D3DXERR_NOTAVAILABLE;
 }
 
+/* Debug aid: HLE_HLSL_DUMP_DIR=<dir> writes every HLSL unit handed to the
+ * compiler as <dir>/<hash>_<entry>_<profile>.hlsl (and .err with the compiler
+ * messages when it fails), so failures can be replayed offline. */
+static void dump_hlsl(const char *src, size_t len, const char *entry, const char *profile,
+                      const char *messages, int failed) {
+    const char *dir = getenv("HLE_HLSL_DUMP_DIR");
+    if (!dir || !*dir || !src) return;
+    uint64_t h = 1469598103934665603ull;
+    for (size_t i = 0; i < len; i++) { h ^= (unsigned char)src[i]; h *= 1099511628211ull; }
+    char path[1024];
+    snprintf(path, sizeof path, "%s/%016llx_%s_%s.hlsl", dir, (unsigned long long)h,
+             entry ? entry : "main", profile ? profile : "none");
+    FILE *f = fopen(path, "wb");
+    if (f) { fwrite(src, 1, len, f); fclose(f); }
+    if (failed) {
+        snprintf(path, sizeof path, "%s/%016llx_%s_%s.err", dir, (unsigned long long)h,
+                 entry ? entry : "main", profile ? profile : "none");
+        f = fopen(path, "wb");
+        if (f) { if (messages) fputs(messages, f); fclose(f); }
+    }
+}
+
 static int do_compile_common(const char *src, size_t src_len, const char *src_name,
                              uint32_t macros_va, uint32_t include_va,
                              const char *entry, const char *profile, uint32_t flags,
@@ -142,6 +165,7 @@ static int do_compile_common(const char *src, size_t src_len, const char *src_na
                                     flags, &out, &messages);
     free(macros);
 
+    dump_hlsl(src, src_len, entry, profile, messages, rc != HLE_VKD3D_OK);
     if (messages) {
         set_out_buf(ppErr, make_dxbuf(messages, strlen(messages) + 1));
         hle_vkd3d_free_messages(messages);
@@ -180,7 +204,7 @@ static void s_D3DXCompileShader(void) {
     uint32_t ppShader = A32(7);
     uint32_t ppErr = A32(8);
     uint32_t ppCT = A32(9);
-    if (!src) { set_out_buf(ppShader,0); set_out_buf(ppErr,0); set_out_buf(ppCT,0); RET(D3DERR_INVALIDCALL,10); return; }
+    if (!src) { set_out_buf(ppShader,0); set_out_buf(ppErr,0); set_out_buf(ppCT,0); FAIL_RET(D3DERR_INVALIDCALL,10); return; }
     size_t slen = src_len ? (size_t)src_len : strlen(src);
     RET((uint32_t)do_compile_common(src, slen, "shader.hlsl", defines, include, entry, profile, flags, ppShader, ppErr, ppCT, 10), 10);
 }
@@ -197,16 +221,16 @@ static void s_D3DXCompileShaderFromFileA(void) {
     uint32_t ppErr = A32(7);
     uint32_t ppCT = A32(8);
     set_out_buf(ppShader,0); set_out_buf(ppErr,0); set_out_buf(ppCT,0);
-    if (!fname) { RET(D3DERR_INVALIDCALL,9); return; }
+    if (!fname) { FAIL_RET(D3DERR_INVALIDCALL,9); return; }
     char host[1024];
     if (!hle_host_path(fname, host, sizeof host)) {
         fprintf(stderr, "[d3dx9] CompileShaderFromFileA: not found: %s\n", fname);
-        RET(D3DERR_INVALIDCALL, 9); return;
+        FAIL_RET(D3DERR_INVALIDCALL, 9); return;
     }
     FILE *f = fopen(host, "rb");
-    if (!f) { RET(D3DERR_INVALIDCALL, 9); return; }
+    if (!f) { FAIL_RET(D3DERR_INVALIDCALL, 9); return; }
     fseek(f, 0, SEEK_END); long sz = ftell(f); fseek(f, 0, SEEK_SET);
-    if (sz < 0) { fclose(f); RET(E_FAIL, 9); return; }
+    if (sz < 0) { fclose(f); FAIL_RET(E_FAIL, 9); return; }
     char *buf = (char *)malloc((size_t)sz + 1);
     if (!buf) { fclose(f); RET(E_OUTOFMEMORY, 9); return; }
     size_t rd = fread(buf, 1, (size_t)sz, f);
@@ -225,7 +249,7 @@ static void s_D3DXPreprocessShader(void) {
     uint32_t ppText = A32(4);
     uint32_t ppErr = A32(5);
     set_out_buf(ppText, 0); set_out_buf(ppErr, 0);
-    if (!src) { RET(D3DERR_INVALIDCALL, 6); return; }
+    if (!src) { FAIL_RET(D3DERR_INVALIDCALL, 6); return; }
     if (!hle_vkd3d_available()) { fail_unavailable(ppText, ppErr, 0, 6); return; }
     size_t slen = src_len ? (size_t)src_len : strlen(src);
     unsigned nmac = 0;

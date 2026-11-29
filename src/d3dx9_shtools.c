@@ -421,7 +421,7 @@ static void assemble_file_common(uint32_t path, uint32_t defines, uint32_t inclu
     if (ppShader) MEM32(ppShader) = 0;
     if (ppErr) MEM32(ppErr) = 0;
     const char *name = path ? (const char *)hle_ptr(path) : NULL;
-    if (!name) { RET(D3DERR_INVALIDCALL_, argc); }
+    if (!name) { FAIL_RET(D3DERR_INVALIDCALL_, argc); }
     if (defines || include) {
         fprintf(stderr, "[d3dx9] shader file tools: defines/include not supported\n");
         RET(D3DXERR_NOTAVAILABLE_, argc);

@@ -93,7 +93,9 @@ static void mock_clip(const float planes[6][4], uint32_t mask) {
 }
 static void mock_set_render_state(uint32_t blend_enable, uint32_t src_blend, uint32_t dst_blend,
                                   uint32_t z_enable, uint32_t z_write, uint32_t z_func,
-                                  uint32_t cull_mode, uint32_t scissor_enable, const int32_t scissor[4]) {
+                                  uint32_t cull_mode, uint32_t scissor_enable, const int32_t scissor[4],
+                                  uint32_t color_write_mask) {
+    (void)color_write_mask;
     (void)blend_enable; (void)src_blend; (void)dst_blend; (void)z_enable;
     (void)z_write; (void)z_func; (void)cull_mode;
     g_last_scissor_enable = scissor_enable;
@@ -219,6 +221,30 @@ int main(void) {
     ok("CreateDevice initialized GPU backend", g_gpu_init_calls == 1);
     ok("CreateDevice GPU size == 1280x720", g_gpu_init_w == 1280 && g_gpu_init_h == 720);
 
+    /* CreateDevice akzeptiert alle Behaviour-Flags (Hinweise, die der HLE
+     * annimmt, ohne Hardware-Features vorzutäuschen). SOFTWARE/HARDWARE/
+     * MIXED_VERTEXPROCESSING, FPU_PRESERVE, MULTITHREADED und PUREDEVICE
+     * werden einzeln und kombiniert bestätigt. */
+    static const uint32_t dev_flags[] = {
+        D3DCREATE_SOFTWARE_VERTEXPROCESSING,
+        D3DCREATE_HARDWARE_VERTEXPROCESSING,
+        D3DCREATE_MIXED_VERTEXPROCESSING,
+        D3DCREATE_FPU_PRESERVE,
+        D3DCREATE_MULTITHREADED,
+        D3DCREATE_PUREDEVICE,
+        D3DCREATE_HARDWARE_VERTEXPROCESSING | D3DCREATE_MULTITHREADED | D3DCREATE_FPU_PRESERVE,
+    };
+    for (size_t f = 0; f < sizeof(dev_flags) / sizeof(dev_flags[0]); f++) {
+        uint32_t *pDevF = (uint32_t *)hle_alloc(4);
+        uint32_t a_devf[7] = {
+            d3d9, 0, D3DDEVTYPE_HAL, 0x1001,
+            dev_flags[f], A(pp), A(pDevF)
+        };
+        ok("CreateDevice mit Behaviour-Flags",
+           call("IDirect3D9::CreateDevice", 7, a_devf) == D3D_OK);
+        ok("CreateDevice mit Flags liefert Gerät", *pDevF != 0);
+    }
+
     /* 8. Device state and parameters */
     D3DVIEWPORT9 *vp = (D3DVIEWPORT9 *)hle_alloc(sizeof(D3DVIEWPORT9));
     uint32_t a_vp[2] = { dev, A(vp) };
@@ -277,16 +303,36 @@ int main(void) {
     pp2->BackBufferWidth = 800;
     pp2->BackBufferHeight = 600;
     uint32_t a_reset[2] = { dev, A(pp2) };
+    /* Der Zähler wird zurückgesetzt, weil der vorangehende
+     * Behaviour-Flag-Loop weitere Geräte (und damit init_device-Aufrufe)
+     * erzeugt hat. */
+    g_gpu_init_calls = 0;
+    g_gpu_init_w = 0;
+    g_gpu_init_h = 0;
     ok("Reset hr == 0", call("IDirect3DDevice9::Reset", 2, a_reset) == D3D_OK);
     ok("Reset reinitialized GPU backend with 800x600",
-       g_gpu_init_calls == 2 && g_gpu_init_w == 800 && g_gpu_init_h == 600);
+       g_gpu_init_calls == 1 && g_gpu_init_w == 800 && g_gpu_init_h == 600);
     uint32_t a_vp2[2] = { dev, A(vp) };
     call("IDirect3DDevice9::GetViewport", 2, a_vp2);
     ok("Reset viewport == 800x600", vp->Width == 800 && vp->Height == 600);
     memcpy(pp2, pp, sizeof(*pp));
     call("IDirect3DDevice9::Reset", 2, a_reset);
     ok("Reset restored GPU backend to 1280x720",
-       g_gpu_init_calls == 3 && g_gpu_init_w == 1280 && g_gpu_init_h == 720);
+       g_gpu_init_calls == 2 && g_gpu_init_w == 1280 && g_gpu_init_h == 720);
+    /* Reset mit Format- und Fensterwechsel (beide Formate sind anlegbar,
+     * Fenster und Vollbild werden akzeptiert). */
+    D3DPRESENT_PARAMETERS *pp3 = (D3DPRESENT_PARAMETERS *)hle_alloc(sizeof(D3DPRESENT_PARAMETERS));
+    memcpy(pp3, pp, sizeof(*pp));
+    pp3->BackBufferFormat = D3DFMT_X8R8G8B8;
+    pp3->Windowed = 0;
+    uint32_t a_reset3[2] = { dev, A(pp3) };
+    ok("Reset auf X8R8G8B8 fullscreen == D3D_OK",
+       call("IDirect3DDevice9::Reset", 2, a_reset3) == D3D_OK);
+    memcpy(pp3, pp, sizeof(*pp));
+    pp3->BackBufferFormat = D3DFMT_X8R8G8B8;
+    pp3->Windowed = 1;
+    ok("Reset zurück auf A8R8G8B8 windowed == D3D_OK",
+       call("IDirect3DDevice9::Reset", 2, a_reset3) == D3D_OK);
     hle_d3d9_set_gpu(g_gpu_prev);
 
     /* Device-loss / recovery contract (public D3D9): TestCooperativeLevel
@@ -1435,8 +1481,9 @@ int main(void) {
         ok("SetRenderState(STENCILENABLE,1) D3D_OK",
            call("IDirect3DDevice9::SetRenderState", 3,
                 (uint32_t[]){ dev, D3DRS_STENCILENABLE, 1 }) == D3D_OK);
-        ok("DrawPrimitive with stencil == D3DERR_NOTAVAILABLE",
-           call("IDirect3DDevice9::DrawPrimitive", 4, a_draw) == D3DERR_NOTAVAILABLE);
+        /* The device uses D24S8, which has a real stencil attachment. */
+        ok("DrawPrimitive with stencil == D3D_OK",
+           call("IDirect3DDevice9::DrawPrimitive", 4, a_draw) == D3D_OK);
         ok("SetRenderState(STENCILENABLE,0) D3D_OK",
            call("IDirect3DDevice9::SetRenderState", 3,
                 (uint32_t[]){ dev, D3DRS_STENCILENABLE, 0 }) == D3D_OK);
@@ -1462,16 +1509,16 @@ int main(void) {
         ok("SetRenderState(COLORWRITEENABLE,0) D3D_OK",
            call("IDirect3DDevice9::SetRenderState", 3,
                 (uint32_t[]){ dev, D3DRS_COLORWRITEENABLE, 0 }) == D3D_OK);
-        ok("DrawPrimitive with COLORWRITEENABLE == 0 == D3DERR_NOTAVAILABLE",
-           call("IDirect3DDevice9::DrawPrimitive", 4, a_draw) == D3DERR_NOTAVAILABLE);
+        ok("DrawPrimitive with COLORWRITEENABLE == 0 == D3D_OK (mask reaches the backend)",
+           call("IDirect3DDevice9::DrawPrimitive", 4, a_draw) == D3D_OK);
         ok("SetRenderState(COLORWRITEENABLE,0xF) D3D_OK",
            call("IDirect3DDevice9::SetRenderState", 3,
                 (uint32_t[]){ dev, D3DRS_COLORWRITEENABLE, 0xF }) == D3D_OK);
         ok("SetRenderState(COLORWRITEENABLE1,0x8) D3D_OK",
            call("IDirect3DDevice9::SetRenderState", 3,
                 (uint32_t[]){ dev, D3DRS_COLORWRITEENABLE1, 0x8 }) == D3D_OK);
-        ok("DrawPrimitive with COLORWRITEENABLE1 == 0x8 == D3DERR_NOTAVAILABLE",
-           call("IDirect3DDevice9::DrawPrimitive", 4, a_draw) == D3DERR_NOTAVAILABLE);
+        ok("DrawPrimitive with COLORWRITEENABLE1 == 0x8 == D3D_OK (no second render target)",
+           call("IDirect3DDevice9::DrawPrimitive", 4, a_draw) == D3D_OK);
         ok("SetRenderState(COLORWRITEENABLE1,0xF) D3D_OK",
            call("IDirect3DDevice9::SetRenderState", 3,
                 (uint32_t[]){ dev, D3DRS_COLORWRITEENABLE1, 0xF }) == D3D_OK);

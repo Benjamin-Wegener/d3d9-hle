@@ -48,7 +48,7 @@ static void put32(uint8_t *b, uint32_t o, uint32_t v) {
 static uint32_t V_ver, V_size, V_find, V_ct;
 
 /* Genuine compiler output: self-written ps_2_0 shader from
- * a small hand-written HLSL pixel shader compiled to ps_2_0 with vkd3d-shader, as a
+ * compiling it with vkd3d, as a
  * token array. This is NOT a hand-built table - it checks the real layout. */
 static const uint32_t s_real_ps20[30] = {
     0xFFFF0200u, 0x0018FFFEu, 0x42415443u, 0x0000001Cu, 0x00000048u,

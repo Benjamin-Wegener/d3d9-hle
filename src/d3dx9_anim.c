@@ -483,7 +483,7 @@ void ka_RegisterAnimationSRTKeys(void) {
     uint32_t sk = A32(5), rk = A32(6), tk = A32(7), out = A32(8);
     kfset_t *k = KFS(self);
     uint32_t hr = D3DERR_INVALIDCALL;
-    if ((ns && !sk) || (nr && !rk) || (nt && !tk)) RET(D3DERR_INVALIDCALL, 9);
+    if ((ns && !sk) || (nr && !rk) || (nt && !tk)) FAIL_RET(D3DERR_INVALIDCALL, 9);
     a_anim *na = (a_anim *)hle_alloc(sizeof *na);
     if (!na) RET(ANIM_E_OUTOFMEM, 9);
     memset(na, 0, sizeof *na);
@@ -833,7 +833,7 @@ void s_D3DXCreateAnimationController(void) {
     uint32_t mo = A32(0), ms = A32(1), mt = A32(2), me = A32(3), out = A32(4);
     uint32_t hr = out ? D3D_OK : D3DERR_INVALIDCALL;
     if (hr == D3D_OK) {
-        if (!mo || !ms || !mt) RET(D3DERR_INVALIDCALL, 5);
+        if (!mo || !ms || !mt) FAIL_RET(D3DERR_INVALIDCALL, 5);
         uint32_t obj; ctrl_t *c;
         if (!g_vt_ctrl) g_vt_ctrl = hle_com_vtable(ctrl_methods);
         obj = hle_com_new(g_vt_ctrl, 8u + sizeof(ctrl_t));

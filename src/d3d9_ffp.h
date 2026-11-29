@@ -116,6 +116,14 @@ typedef struct {
     float fog_end;
     float fog_density;
     uint32_t fog_color;
+    /* Public D3D9 render states. range_fog_enable = D3DRS_RANGEFOGENABLE:
+     * vertex fog then uses the camera-to-vertex distance instead of |z_eye|.
+     * fog_table_mode = D3DRS_FOGTABLEMODE (0 = vertex fog): per-pixel fog uses
+     * the projected depth, and range fog does not apply to per-pixel fog.
+     * NOTE: d3d9_idirect3ddevice9.c still has to forward both states into this
+     * descriptor (out of scope here); zero keeps the plain vertex-fog path. */
+    uint32_t range_fog_enable;
+    uint32_t fog_table_mode;
     uint32_t alpha_test_enable;
     uint32_t alpha_func;    /* D3D9_CMP_* */
     uint32_t alpha_ref;     /* 0..255 */

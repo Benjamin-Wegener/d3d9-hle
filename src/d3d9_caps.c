@@ -7,30 +7,72 @@
 #include "d3d9_format.h"
 #include "d3d9_caps.h"
 
+/* The one table both CheckDeviceFormat and CheckDepthStencilMatch use. Only
+ * attachments d3d9_metal.m really creates are listed; see d3d9_caps.h. */
+static const d3d9_depth_format_t s_depth_formats[] = {
+    { D3DFMT_D16,           D3D9_DEPTH_D16,     0u, 1u },
+    { D3DFMT_D24X8,         D3D9_DEPTH_D32F,    0u, 1u },
+    { D3DFMT_D32,           D3D9_DEPTH_D32F,    0u, 1u },
+    { D3DFMT_D32F_LOCKABLE, D3D9_DEPTH_D32F,    0u, 1u },
+    { D3DFMT_D24S8,         D3D9_DEPTH_D32F_S8, 8u, 1u },
+    { D3DFMT_D24FS8,        D3D9_DEPTH_D32F_S8, 8u, 1u },
+};
+
+const d3d9_depth_format_t *d3d9_depth_format_lookup(uint32_t d3dfmt)
+{
+    for (size_t i = 0; i < sizeof(s_depth_formats) / sizeof(s_depth_formats[0]); i++)
+        if (s_depth_formats[i].d3dfmt == d3dfmt) return &s_depth_formats[i];
+    return NULL;
+}
+
+int d3d9_depth_format_is_float32(uint32_t d3dfmt)
+{
+    const d3d9_depth_format_t *d = d3d9_depth_format_lookup(d3dfmt);
+    return d != NULL && d->kind == D3D9_DEPTH_D32F;
+}
+
+/* create_render_target() only produces BGRA8; these are also the only formats
+ * an adapter/display mode can report. */
+static int colour_renderable(uint32_t fmt)
+{
+    return fmt == D3DFMT_A8R8G8B8 || fmt == D3DFMT_X8R8G8B8;
+}
+
 uint32_t d3d9_caps_check_format(uint32_t adapter_format, uint32_t usage,
                                 uint32_t res_type, uint32_t check_format)
 {
+    const d3d9_depth_format_t *depth = d3d9_depth_format_lookup(check_format);
     (void)adapter_format;
-    /* The only real depth surface is the backend's Depth32Float attachment;
-     * it has no stencil. d3d9_format.c covers the colour formats, not this. */
+
     if (usage & D3DUSAGE_DEPTHSTENCIL) {
-        if ((usage & ~(uint32_t)D3DUSAGE_DEPTHSTENCIL) != 0u)
+        /* Depth-stencil cannot be combined with RENDERTARGET or QUERY_*. */
+        if ((usage & ~(uint32_t)D3DUSAGE_DEPTHSTENCIL) != 0u || !depth)
             return D3DERR_NOTAVAILABLE;
-        return (res_type == D3DRTYPE_SURFACE &&
-                check_format == D3DFMT_D32F_LOCKABLE) ? D3D_OK : D3DERR_NOTAVAILABLE;
+        if (res_type == D3DRTYPE_SURFACE) return D3D_OK;
+        if (res_type == D3DRTYPE_TEXTURE)
+            return depth->texture_ok ? D3D_OK : D3DERR_NOTAVAILABLE;
+        return D3DERR_NOTAVAILABLE;
     }
-    /* d3d9_format.c is the single source of truth for pixel formats. */
+
+    /* QUERY_* are capability questions. A positive answer must name a real
+     * pass: only the sRGB write pass exists in d3d9_metal.m. */
+    if (usage == D3DUSAGE_QUERY_SRGBWRITE)
+        return colour_renderable(check_format) &&
+               (res_type == D3DRTYPE_SURFACE || res_type == D3DRTYPE_TEXTURE)
+               ? D3D_OK : D3DERR_NOTAVAILABLE;
+    if (usage != 0u && usage != D3DUSAGE_RENDERTARGET)
+        return D3DERR_NOTAVAILABLE;
+
+    /* A depth format without D3DUSAGE_DEPTHSTENCIL is not a colour surface. */
+    if (depth) return D3DERR_NOTAVAILABLE;
     if (check_format == D3DFMT_UNKNOWN || !d3d9_format_is_supported(check_format))
         return D3DERR_NOTAVAILABLE;
     /* Metal has 2D textures (also cube) and surfaces, but no volume path. */
     if (res_type != D3DRTYPE_SURFACE && res_type != D3DRTYPE_TEXTURE &&
         res_type != D3DRTYPE_CUBETEXTURE)
         return D3DERR_NOTAVAILABLE;
-    /* Render targets are BGRA8 only in the Metal backend (create_render_target). */
-    if (usage & D3DUSAGE_RENDERTARGET) {
-        if (check_format != D3DFMT_A8R8G8B8 && check_format != D3DFMT_X8R8G8B8)
-            return D3DERR_NOTAVAILABLE;
-    }
+    if (usage == D3DUSAGE_RENDERTARGET && !colour_renderable(check_format))
+        return D3DERR_NOTAVAILABLE;
     return D3D_OK;
 }
 
@@ -38,9 +80,12 @@ uint32_t d3d9_caps_check_multisample(uint32_t format, uint32_t windowed,
                                      uint32_t sample_type, uint32_t *quality)
 {
     (void)windowed;
-    /* The Metal backend renders into a real multisample texture and resolves
-     * it with a blit pass (d3d9_metal.m). 2x and 4x are supported at quality 0. */
+    /* The backend renders into a real multisample texture and resolves it with
+     * a blit pass. Its MSAA depth attachment is Depth32Float, so only colour
+     * render targets and the float-depth formats can be honestly reported. */
     if (quality) *quality = 0;
+    if (!colour_renderable(format) && !d3d9_depth_format_is_float32(format))
+        return D3DERR_NOTAVAILABLE;
     if (sample_type == 0u || sample_type == 2u || sample_type == 4u) return D3D_OK;
     return D3DERR_NOTAVAILABLE;
 }
@@ -51,15 +96,14 @@ uint32_t d3d9_caps_check_depth_stencil(uint32_t adapter, uint32_t device_type,
 {
     if (adapter != 0u || device_type != D3DDEVTYPE_HAL)
         return D3DERR_INVALIDCALL;
-    /* Both formats must be ones this HLE can really create. */
-    if (!d3d9_format_is_supported(adapter_format) ||
+    if (!colour_renderable(adapter_format) ||
         d3d9_caps_check_format(adapter_format, D3DUSAGE_RENDERTARGET,
                                D3DRTYPE_SURFACE, rt_format) != D3D_OK)
         return D3DERR_NOTAVAILABLE;
-    /* Backend attachment is MTLPixelFormatDepth32Float with no stencil. The
-     * public D3D9 name for that depth format is D32F_LOCKABLE; every other
-     * depth/stencil combination is unsupported. */
-    return ds_format == D3DFMT_D32F_LOCKABLE ? D3D_OK : D3DERR_NOTAVAILABLE;
+    /* Exactly the same answer as CheckDeviceFormat(...DEPTHSTENCIL...) on a
+     * surface: one table, so the two queries cannot drift apart. */
+    return d3d9_caps_check_format(adapter_format, D3DUSAGE_DEPTHSTENCIL,
+                                  D3DRTYPE_SURFACE, ds_format);
 }
 
 uint32_t d3d9_caps_mode_count(uint32_t format)
@@ -143,13 +187,20 @@ void d3d9_caps_fill(D3DCAPS9 *c)
     c->TextureCaps = D3D9_CAPS_TEX_PERSPECTIVE | D3D9_CAPS_TEX_ALPHA |
                      D3D9_CAPS_TEX_CUBEMAP;
     c->MaxVolumeExtent = 0;
-    c->StencilCaps = 0;                 /* depth 32F only, no stencil attachment */
+    /* D24S8/D24FS8 create a real 8-bit stencil attachment and d3d9_metal.m
+     * applies every one of these ops through MTLDepthStencilState. */
+    c->StencilCaps = D3D9_CAPS_STENCIL_ALL;
     c->MaxTextureBlendStages = 8;
     c->MaxSimultaneousTextures = 16;    /* 16 sampler slots in prepare_encoder() */
     c->MaxStreams = 16;
     c->MaxStreamStride = 1024;
     c->MaxPrimitiveCount = 0x00555555u;
     c->MaxVertexIndex = 0x00FFFFFFu;
+
+    /* Public D3DPRESENT_INTERVAL_* values: DEFAULT/ONE/TWO/THREE/FOUR and
+     * IMMEDIATE (0x80000000) are all honoured by d3d9_vsync.c; TWO..FOUR
+     * only in fullscreen. */
+    c->PresentationIntervals = 0x8000000Fu;   /* ONE|TWO|THREE|FOUR|IMMEDIATE */
 
     /* Only render-target index 0 is bound (dev9_SetRenderTarget). */
     c->NumSimultaneousRTs = 1;

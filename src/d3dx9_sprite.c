@@ -15,6 +15,7 @@
  * public DirectX 9 values.
  */
 #include <stdint.h>
+#include "d3d9_hle.h"
 #include <string.h>
 #include "win32hle.h"
 void d3d_QueryInterface(void);
@@ -45,7 +46,7 @@ enum {
     DEV_BeginStateBlock = 60, DEV_EndStateBlock = 61,
     DEV_SetTexture = 65, DEV_SetTextureStageState = 67, DEV_SetSamplerState = 69,
     DEV_SetNPatchMode = 79, DEV_DrawPrimitiveUP = 83,
-    DEV_CreateVertexDeclaration = 86, DEV_SetVertexDeclaration = 87,
+    DEV_CreateVertexDeclaration = 86, DEV_SetVertexDeclaration = 87, DEV_SetFVF = 89,
     DEV_SetVertexShader = 92, DEV_SetStreamSource = 100, DEV_SetIndices = 104,
     DEV_SetPixelShader = 107
 };
@@ -70,7 +71,7 @@ enum {
     R_DIFFUSEMATERIALSOURCE = 145, R_VERTEXBLEND = 151, R_CLIPPLANEENABLE = 152,
     R_INDEXEDVERTEXBLENDENABLE = 167, R_COLORWRITEENABLE = 168, R_BLENDOP = 171,
     R_SRCBLEND = 19, R_DESTBLEND = 20, R_CULLMODE = 22,
-    R_ALPHATESTENABLE = 15, R_FILLMODE = 8, R_SHADEMODE = 9
+    R_ALPHATESTENABLE = 15, R_FILLMODE = 8, R_SHADEMODE = 9, R_ZENABLE = 7
 };
 enum { TFX_DISABLE = 0 };
 enum { TSS_COLOROP = 1, TSS_COLORARG1 = 2, TSS_COLORARG2 = 3, TSS_ALPHAOP = 4,
@@ -154,6 +155,7 @@ static void set_states(sprite_t *s) {
     vcall(dev, DEV_SetNPatchMode, 1, &fbits);
 
     set_render_state(dev, R_ALPHABLENDENABLE, 1);
+    set_render_state(dev, R_ZENABLE, 0);       /* 2D sprites: no depth test (public D3DXSprite) */
     set_render_state(dev, R_ALPHAFUNC, CMP_GREATER);
     set_render_state(dev, R_ALPHAREF, 0x00);
     set_render_state(dev, R_ALPHATESTENABLE, 0);
@@ -202,7 +204,7 @@ static void set_states(sprite_t *s) {
 
     d3dx9_matrix_identity(&mat);
     memcpy(hle_ptr(matva), &mat, 64);
-    { uint32_t a[2] = { 3 /* D3DTS_WORLD */, matva }; vcall(dev, DEV_SetTransform, 2, a); }
+    { uint32_t a[2] = { 256 /* D3DTS_WORLD */, matva }; vcall(dev, DEV_SetTransform, 2, a); }
     { uint32_t a[2] = { 2 /* D3DTS_VIEW */, hle_va(&s->view) }; vcall(dev, DEV_SetTransform, 2, a); }
 
     /* Projection: an ortho matching the current viewport (screen-space y down). */
@@ -214,7 +216,7 @@ static void set_states(sprite_t *s) {
     hle_free(hle_ptr(vp));
     ortho_offcenter_lh(&mat, vx + 0.5f, vw + vx + 0.5f, vh + vy + 0.5f, vy + 0.5f, mnz, mxy);
     memcpy(hle_ptr(matva), &mat, 64);
-    { uint32_t a[2] = { 1 /* D3DTS_PROJECTION */, matva }; vcall(dev, DEV_SetTransform, 2, a); }
+    { uint32_t a[2] = { 3 /* D3DTS_PROJECTION */, matva }; vcall(dev, DEV_SetTransform, 2, a); }
     hle_free(hle_ptr(matva));
 }
 
@@ -243,7 +245,7 @@ static uint32_t make_decl(uint32_t dev) {
 static void sp_GetDevice(void) {                    /* (this, &device) */
     sprite_t *s = SPR(A32(0));
     uint32_t out = A32(1);
-    if (!out) RET(D3DERR_INVALIDCALL, 2);
+    if (!out) FAIL_RET(D3DERR_INVALIDCALL, 2);
     MEM32(out) = s->device;
     vcall(s->device, DEV_AddRef, 0, 0);
     RET(D3D_OK, 2);
@@ -251,14 +253,14 @@ static void sp_GetDevice(void) {                    /* (this, &device) */
 static void sp_GetTransform(void) {                 /* (this, *transform) */
     sprite_t *s = SPR(A32(0));
     uint32_t out = A32(1);
-    if (!out) RET(D3DERR_INVALIDCALL, 2);
+    if (!out) FAIL_RET(D3DERR_INVALIDCALL, 2);
     memcpy(hle_ptr(out), &s->transform, 64);
     RET(D3D_OK, 2);
 }
 static void sp_SetTransform(void) {                 /* (this, *transform) */
     sprite_t *s = SPR(A32(0));
     uint32_t p = A32(1);
-    if (!p) RET(D3DERR_INVALIDCALL, 2);
+    if (!p) FAIL_RET(D3DERR_INVALIDCALL, 2);
     memcpy(&s->transform, hle_ptr(p), 64);
     RET(D3D_OK, 2);
 }
@@ -268,7 +270,7 @@ static void sp_SetWorldViewLH(void) { RET(E_NOTIMPL, 3); }
 static void sp_Begin(void) {                        /* (this, flags) */
     sprite_t *s = SPR(A32(0));
     uint32_t flags = A32(1);
-    if (flags > D3DXSPRITE_FLAGLIMIT || s->ready) RET(D3DERR_INVALIDCALL, 2);
+    if (flags > D3DXSPRITE_FLAGLIMIT || s->ready) FAIL_RET(D3DERR_INVALIDCALL, 2);
 
     if (!s->vdecl) s->vdecl = make_decl(s->device);
 
@@ -293,6 +295,10 @@ static void sp_Begin(void) {                        /* (this, flags) */
     {
         uint32_t z = 0;
         { uint32_t a[1] = { s->vdecl }; vcall(s->device, DEV_SetVertexDeclaration, 1, a); }
+        /* The FFP DrawPrimitiveUP path builds its pipeline from the FVF, not a
+         * declaration; without it ctx->fvf is 0 and the draw is silently
+         * dropped. XYZ|DIFFUSE|TEX2 matches make_decl (24-byte vertex). */
+        { uint32_t a[1] = { 0x242u /* XYZ|DIFFUSE|TEX2 */ }; vcall(s->device, DEV_SetFVF, 1, a); }
         { uint32_t vs[4] = { 0, 0, 0, VERTEX_BYTES }; vcall(s->device, DEV_SetStreamSource, 4, vs); }
         vcall(s->device, DEV_SetIndices, 1, &z);                   /* NULL */
         { uint32_t a[2] = { 0, z }; vcall(s->device, DEV_SetTexture, 2, a); }
@@ -307,7 +313,7 @@ static void sp_Draw(void) {                         /* (this, tex, *rect, *cente
     sprite_t *s = SPR(A32(0));
     uint32_t tex = A32(1), rect = A32(2), center = A32(3), pos = A32(4);
     uint32_t color = A32(5);
-    if (!tex || !s->ready) RET(D3DERR_INVALIDCALL, 6);
+    if (!tex || !s->ready) FAIL_RET(D3DERR_INVALIDCALL, 6);
     if (s->count >= MAX_SPRITES) RET(E_OUTOFMEMORY, 6);
 
     sentry *e = &s->sprites[s->count];
@@ -404,7 +410,7 @@ static void sp_Flush(void) {                        /* (this) */
 
 static void sp_End(void) {                          /* (this) */
     sprite_t *s = SPR(A32(0));
-    if (!s->ready) RET(D3DERR_INVALIDCALL, 1);
+    if (!s->ready) FAIL_RET(D3DERR_INVALIDCALL, 1);
     flush_impl(s);
     if (s->stateblock && !(s->flags & D3DXSPRITE_DONOTSAVESTATE))
         vcall(s->stateblock, SB_Apply, 0, 0);
@@ -472,7 +478,7 @@ static const win32hle_shim sprite_methods[] = {
 /* D3DXCreateSprite(device, &sprite): 2 args. Registered in d3dx9.c's table. */
 void s_D3DXCreateSprite(void) {
     uint32_t device = A32(0), out = A32(1);
-    if (!device || !out) { if (out) MEM32(out) = 0; RET(D3DERR_INVALIDCALL, 2); }
+    if (!device || !out) { if (out) MEM32(out) = 0; FAIL_RET(D3DERR_INVALIDCALL, 2); }
     if (!g_vt) g_vt = hle_com_vtable(sprite_methods);
     uint32_t obj = hle_com_new(g_vt, 8 + sizeof(sprite_t));
     sprite_t *s = SPR(obj);

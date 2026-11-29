@@ -687,7 +687,7 @@ void s_D3DXLoadMeshFromXW(void) {
     /* (pFilename, Options, pD3DDevice, ppAdjacency, ppMaterials, ppEffectInstances, pNumMaterials, ppMesh) */
     uint32_t fn = A32(0), opt = A32(1), dev = A32(2);
     uint32_t ppAdj = A32(3), ppMat = A32(4), ppEff = A32(5), pNum = A32(6), ppMesh = A32(7);
-    if (!fn) { RET(D3DERR_INVALIDCALL_, 8); }
+    if (!fn) { FAIL_RET(D3DERR_INVALIDCALL_, 8); }
     /* simple wide-to-ASCII/UTF-8-ish conversion for path */
     uint16_t *w = (uint16_t *)hle_ptr(fn);
     char path[1024]; size_t n = 0;
@@ -985,9 +985,9 @@ void s_D3DXLoadMeshHierarchyFromXA(void) {
     uint32_t fn = A32(0), flags = A32(1), dev = A32(2);
     uint32_t alloc = A32(3), user = A32(4), ppFrame = A32(5), ppAnim = A32(6);
     const char *path = fn ? (const char *)hle_ptr(fn) : NULL;
-    if (!path) { if (ppFrame) MEM32(ppFrame) = 0; if (ppAnim) MEM32(ppAnim) = 0; RET(D3DERR_INVALIDCALL_, 7); }
+    if (!path) { if (ppFrame) MEM32(ppFrame) = 0; if (ppAnim) MEM32(ppAnim) = 0; FAIL_RET(D3DERR_INVALIDCALL_, 7); }
     FILE *f = fopen(path, "rb");
-    if (!f) { fprintf(stderr, "[d3dx9_xfile] hierarchy: cannot open '%s'\n", path); if (ppFrame) MEM32(ppFrame) = 0; if (ppAnim) MEM32(ppAnim) = 0; RET(D3DERR_INVALIDCALL_, 7); }
+    if (!f) { fprintf(stderr, "[d3dx9_xfile] hierarchy: cannot open '%s'\n", path); if (ppFrame) MEM32(ppFrame) = 0; if (ppAnim) MEM32(ppAnim) = 0; FAIL_RET(D3DERR_INVALIDCALL_, 7); }
     fseek(f, 0, SEEK_END); long sz = ftell(f); fseek(f, 0, SEEK_SET);
     if (sz <= 0 || sz > (long)(16*1024*1024)) { fclose(f); if (ppFrame) MEM32(ppFrame) = 0; if (ppAnim) MEM32(ppAnim) = 0; RET(E_FAIL_, 7); }
     char *buf = (char *)malloc((size_t)sz);
@@ -1003,13 +1003,13 @@ void s_D3DXLoadMeshHierarchyFromXW(void) {
     /* (pFilename, Flags, pD3DDevice, pAlloc, pUserDataLoader, ppFrameHierarchy, ppAnimController) */
     uint32_t fn = A32(0), flags = A32(1), dev = A32(2);
     uint32_t alloc = A32(3), user = A32(4), ppFrame = A32(5), ppAnim = A32(6);
-    if (!fn) { if (ppFrame) MEM32(ppFrame) = 0; if (ppAnim) MEM32(ppAnim) = 0; RET(D3DERR_INVALIDCALL_, 7); }
+    if (!fn) { if (ppFrame) MEM32(ppFrame) = 0; if (ppAnim) MEM32(ppAnim) = 0; FAIL_RET(D3DERR_INVALIDCALL_, 7); }
     uint16_t *w = (uint16_t *)hle_ptr(fn);
     char path[1024]; size_t n = 0;
     while (w[n] && n < sizeof(path)-1) { uint16_t ch = w[n]; path[n] = (ch < 128) ? (char)ch : '?'; n++; }
     path[n] = '\0';
     FILE *f = fopen(path, "rb");
-    if (!f) { fprintf(stderr, "[d3dx9_xfile] hierarchy: cannot open '%s'\n", path); if (ppFrame) MEM32(ppFrame) = 0; if (ppAnim) MEM32(ppAnim) = 0; RET(D3DERR_INVALIDCALL_, 7); }
+    if (!f) { fprintf(stderr, "[d3dx9_xfile] hierarchy: cannot open '%s'\n", path); if (ppFrame) MEM32(ppFrame) = 0; if (ppAnim) MEM32(ppAnim) = 0; FAIL_RET(D3DERR_INVALIDCALL_, 7); }
     fseek(f, 0, SEEK_END); long sz = ftell(f); fseek(f, 0, SEEK_SET);
     if (sz <= 0 || sz > (long)(16*1024*1024)) { fclose(f); if (ppFrame) MEM32(ppFrame) = 0; if (ppAnim) MEM32(ppAnim) = 0; RET(E_FAIL_, 7); }
     char *buf = (char *)malloc((size_t)sz);
@@ -1050,7 +1050,7 @@ void s_D3DXFrameDestroy(void) {
     uint32_t frame = A32(0);
     uint32_t alloc = A32(1);
     if (!frame) { RET(D3D_OK_, 2); }
-    if (!alloc) { fprintf(stderr, "[d3dx9_xfile] FrameDestroy: NULL alloc\n"); RET(D3DERR_INVALIDCALL_, 2); }
+    if (!alloc) { fprintf(stderr, "[d3dx9_xfile] FrameDestroy: NULL alloc\n"); FAIL_RET(D3DERR_INVALIDCALL_, 2); }
     /* destroy siblings chain at root level too? D3DXFrameDestroy destroys frame_root and its children/subtrees;
      * siblings of frame_root are not destroyed by FrameDestroy per docs - it destroys the hierarchy rooted at frame_root. */
     frame_destroy_recursive(alloc, frame);

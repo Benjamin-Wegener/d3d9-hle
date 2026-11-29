@@ -181,6 +181,8 @@ typedef struct {
     uint32_t dmod;          /* destination modifier (bits 20..23) */
     uint32_t shift;         /* destination shift (bits 24..27) */
     int      rel;           /* relative addressing (bit 13) */
+    uint32_t rel_type;      /* relative address register type */
+    uint32_t rel_num;       /* relative address register number */
 } operand_t;
 
 /* Operand tokens follow the Microsoft D3D9 format: register type in bits
@@ -209,6 +211,9 @@ typedef struct {
     int      ps;
     unsigned major, minor;
     uint32_t inputs_mask;
+    uint8_t  ps_in_dcl[16], ps_in_usage[16], ps_in_index[16];
+    uint8_t  vs_in_dcl[16], vs_in_usage[16], vs_in_index[16];
+    uint8_t  vs_out_dcl[12], vs_out_usage[12], vs_out_index[12];
     uint32_t samplers_mask;
     uint32_t sampler_kind[16];
     uint32_t def_f_set, def_i_set, def_b_set;
@@ -244,7 +249,7 @@ static int reg_max(ctx_t *c, uint32_t type) {
     case D3DSPR_ADDR: return c->ps ? 8 : 1;
     case D3DSPR_RASTOUT: return 3;
     case D3DSPR_ATTROUT: return 2;
-    case D3DSPR_TEXCRDOUT: return 8;
+    case D3DSPR_TEXCRDOUT: return c->major >= 3 ? 16 : 8;
     case D3DSPR_CONSTINT: return 16;
     case D3DSPR_COLOROUT: return 4;
     case D3DSPR_DEPTHOUT: return 1;
@@ -285,7 +290,12 @@ static void reg_expr(ctx_t *c, const operand_t *op, char *out, size_t n) {
     case D3DSPR_TEMP:          snprintf(out, n, "s.r[%u]", op->num); break;
     case D3DSPR_INPUT:         snprintf(out, n, "s.v[%u]", op->num); break;
     case D3DSPR_CONST:
-        if (op->rel) snprintf(out, n, "c[int(s.a0.x) + %u]", op->num);
+        if (op->rel) {
+            if (op->rel_type == D3DSPR_LOOP)
+                snprintf(out, n, "c[int(s.aL[%u].x) + %u]", op->rel_num, op->num);
+            else
+                snprintf(out, n, "c[int(s.a0.x) + %u]", op->num);
+        }
         else if (c->def_f_set & (1u << op->num)) {
             const float *v = c->def_f[op->num];
             snprintf(out, n, "float4(%.9g,%.9g,%.9g,%.9g)", v[0], v[1], v[2], v[3]);
@@ -306,7 +316,12 @@ static void reg_expr(ctx_t *c, const operand_t *op, char *out, size_t n) {
         else snprintf(out, n, "s.oT[%u]", op->num);
         break;
     case D3DSPR_CONSTINT:
-        if (op->rel) { snprintf(out, n, "ci[int(s.a0.x) + %u]", op->num); }
+        if (op->rel) {
+            if (op->rel_type == D3DSPR_LOOP)
+                snprintf(out, n, "ci[int(s.aL[%u].x) + %u]", op->rel_num, op->num);
+            else
+                snprintf(out, n, "ci[int(s.a0.x) + %u]", op->num);
+        }
         else if (c->def_i_set & (1u << op->num)) {
             const int *v = c->def_i[op->num];
             snprintf(out, n, "int4(%d,%d,%d,%d)", v[0], v[1], v[2], v[3]);
@@ -319,7 +334,12 @@ static void reg_expr(ctx_t *c, const operand_t *op, char *out, size_t n) {
     case D3DSPR_CONST3:        snprintf(out, n, "c[%u + 512]", op->num); break;
     case D3DSPR_CONST4:        snprintf(out, n, "c[%u + 768]", op->num); break;
     case D3DSPR_CONSTBOOL:
-        if (op->rel) { snprintf(out, n, "cb[int(s.a0.x) + %u]", op->num); }
+        if (op->rel) {
+            if (op->rel_type == D3DSPR_LOOP)
+                snprintf(out, n, "cb[int(s.aL[%u].x) + %u]", op->rel_num, op->num);
+            else
+                snprintf(out, n, "cb[int(s.a0.x) + %u]", op->num);
+        }
         else if (c->def_b_set & (1u << op->num)) {
             const int *v = c->def_b[op->num];
             snprintf(out, n, "bool4(%s,%s,%s,%s)",
@@ -360,9 +380,12 @@ static int src_expr(ctx_t *c, const operand_t *op, char *out, size_t n) {
     char base[96];
     reg_expr(c, op, base, sizeof(base));
     if (op->rel && op->type == D3DSPR_INPUT) {
-        /* v[a0.x + n] is read from the local input copy. */
+        /* v[a0.x + n] (or v[aL + n]) is read from the local input copy. */
         char idx[96];
-        snprintf(idx, sizeof(idx), "s.v[int(s.a0.x) + %u]", op->num);
+        if (op->rel_type == D3DSPR_LOOP)
+            snprintf(idx, sizeof(idx), "s.v[int(s.aL[%u].x) + %u]", op->rel_num, op->num);
+        else
+            snprintf(idx, sizeof(idx), "s.v[int(s.a0.x) + %u]", op->num);
         snprintf(base, sizeof(base), "%s", idx);
     }
     char sw[16];
@@ -380,8 +403,9 @@ static int src_expr(ctx_t *c, const operand_t *op, char *out, size_t n) {
     case 1:  snprintf(out, n, "(-%s)", v); break;
     case 2:  snprintf(out, n, "(%s - float4(0.5f))", v); break;
     case 3:  snprintf(out, n, "(-(%s - float4(0.5f)))", v); break;
-    case 4:  snprintf(out, n, "d3d9_sign(%s)", v); break;
-    case 5:  snprintf(out, n, "(-d3d9_sign(%s))", v); break;
+    /* D3DSPSM_SIGN / SIGNNEG are signed scaling (asm _bx2): 2*(x-0.5). */
+    case 4:  snprintf(out, n, "(2.0f * (%s - float4(0.5f)))", v); break;
+    case 5:  snprintf(out, n, "(-2.0f * (%s - float4(0.5f)))", v); break;
     case 6:  snprintf(out, n, "(float4(1.0f) - %s)", v); break;
     case 7:  snprintf(out, n, "(2.0f * %s)", v); break;
     case 8:  snprintf(out, n, "(-2.0f * %s)", v); break;
@@ -427,11 +451,15 @@ static int assign(ctx_t *c, stmtbuf_t *t, const operand_t *dst, const char *expr
             fail(c, "token %u: destination shift is not valid on a bool register", c->cur_token);
             return -1;
         }
-        unsigned scale = 1u << dst->shift;
+        /* D3DSP_DSTSHIFT is a signed 4-bit field: 1..3 = _x2/_x4/_x8
+         * (multiply), 13..15 = _d8/_d4/_d2 (divide). */
+        int sh = (dst->shift & 8u) ? (int)dst->shift - 16 : (int)dst->shift;
+        unsigned scale = 1u << (sh < 0 ? -sh : sh);
+        const char *op = sh < 0 ? "/" : "*";
         if (int_dst_register(c, dst->type))
-            snprintf(shifted, sizeof(shifted), "(%s) * int4(%u)", e, scale);
+            snprintf(shifted, sizeof(shifted), "(%s) %s int4(%u)", e, op, scale);
         else
-            snprintf(shifted, sizeof(shifted), "(%s) * float(%u.0f)", e, scale);
+            snprintf(shifted, sizeof(shifted), "(%s) %s float(%u.0f)", e, op, scale);
         e = shifted;
     }
     if (dst->dmod & 1u) {
@@ -448,6 +476,18 @@ static int assign(ctx_t *c, stmtbuf_t *t, const operand_t *dst, const char *expr
         fail(c, "token %u: destination has an empty write mask", c->cur_token);
         return -1;
     }
+    /* The Metal backend binds exactly one colour attachment (oC0) and has no
+     * fragment-depth output. Writing oC1..oC3 or oDepth would be silently
+     * discarded by the generated MSL - a false OK. Report it instead. */
+    if (c->ps && dst->type == D3DSPR_COLOROUT && dst->num > 0) {
+        fail(c, "token %u: MRT output oC%u is not supported (one render target)",
+             c->cur_token, dst->num);
+        return -1;
+    }
+    if (c->ps && dst->type == D3DSPR_DEPTHOUT) {
+        fail(c, "token %u: oDepth output is not supported by the backend", c->cur_token);
+        return -1;
+    }
     for (unsigned i = 0; i < 4; i++) {
         if (!(dst->mask & (1u << i))) continue;
         if (int_dst_register(c, dst->type)) {
@@ -459,6 +499,20 @@ static int assign(ctx_t *c, stmtbuf_t *t, const operand_t *dst, const char *expr
         }
     }
     return 0;
+}
+
+/* A texture sample reads the .xy/.xyz/.w components of its coordinate
+ * operand, and D3D9 shaders almost always write the result back into that
+ * same register (texld r0, r0, s0). assign() emits one statement per
+ * destination component, so an in-place sample would read the already
+ * overwritten coordinate for all but the first component. Evaluate the whole
+ * float4 into a private temporary before writing any destination component. */
+static int assign_texture(ctx_t *c, stmtbuf_t *t, const operand_t *dst,
+                          const char *expr, unsigned idx) {
+    char tmp[64];
+    snprintf(tmp, sizeof tmp, "d3d9_tex_tmp_%u", idx);
+    stmts(t, "    float4 %s = %s;\n", tmp, expr);
+    return assign(c, t, dst, tmp);
 }
 
 /* ---- Opcode arity and version ranges ------------------------------------ */
@@ -644,6 +698,18 @@ static opinfo_t effective_op_info(const ctx_t *c, uint16_t op) {
     return base ? *base : (opinfo_t){ 0, 0, 0, 0, 0, 0 };
 }
 
+/* Is an address-register token expected after the relative operand just read?
+ * Shader model 2+ always has one. vs_1_1 addresses through a0.x implicitly,
+ * but some compilers (vkd3d) write the a0 token there too; a0 is never a
+ * regular source in vs_1_1, so such a token can only be that one. */
+static int rel_token_follows(const ctx_t *c, const uint32_t *tokens, uint32_t n, uint32_t pos) {
+    if (c->major >= 2) return 1;
+    if (c->ps || pos >= n) return 0;
+    uint32_t t = tokens[pos];
+    uint32_t type = ((t >> 28u) & 7u) | (((t >> 11u) & 3u) << 3u);
+    return (t >> 31u) && type == 3u /* D3DSPR_ADDR */;
+}
+
 /* Number of tokens following the opcode token. Relative-address tokens
  * (SM 2+) and the optional predicate token are included. */
 static uint32_t operand_count(ctx_t *c, const uint32_t *tokens, uint32_t n,
@@ -659,7 +725,7 @@ static uint32_t operand_count(ctx_t *c, const uint32_t *tokens, uint32_t n,
         if (pos >= n) return UINT32_MAX;
         operand_t d = parse_operand(tokens[pos++], 1);
         count++;
-        if (!literal_values && d.rel && c->major >= 2) {
+        if (!literal_values && d.rel && rel_token_follows(c, tokens, n, pos)) {
             if (pos >= n) return UINT32_MAX;
             pos++; count++;
         }
@@ -672,7 +738,7 @@ static uint32_t operand_count(ctx_t *c, const uint32_t *tokens, uint32_t n,
         if (pos >= n) return UINT32_MAX;
         operand_t s = parse_operand(tokens[pos++], 0);
         count++;
-        if (!literal_values && s.rel && c->major >= 2) {
+        if (!literal_values && s.rel && rel_token_follows(c, tokens, n, pos)) {
             if (pos >= n) return UINT32_MAX;
             pos++; count++;
         }
@@ -685,7 +751,7 @@ static uint32_t predicate_token_index(ctx_t *c, const uint32_t *tokens,
     uint32_t pos = idx + 1;
     for (uint32_t k = 0; k < info->ndst; k++) {
         operand_t d = parse_operand(tokens[pos++], 1);
-        if (d.rel && c->major >= 2) pos++;
+        if (d.rel && rel_token_follows(c, tokens, UINT32_MAX, pos)) pos++;
     }
     return pos;
 }
@@ -702,11 +768,16 @@ static void emit_preamble(ctx_t *c) {
           "    int4 a0, aL[16], ci[16];\n"
           "    bool4 cb[16], p[4];\n"
           "};\n\n"
-          "struct D3D9Clip { uint4 mask; float4 planes[6]; };\n\n");
+          "struct D3D9Clip { uint4 mask; float4 planes[6]; };\n"
+          "/* FOG at buffer(5): the first fields of ffp_uniforms_payload_t. */\n"
+          "struct D3D9Fog { float4x4 mvp; float4 color; float start; float end; float density; float pad; };\n\n");
     sb(b, "static float4 d3d9_sign(float4 v) { return sign(v); }\n"
-          "static float4 d3d9_dz(float4 v) { return float4(v.z); }\n"
-          "static float4 d3d9_dw(float4 v) { return float4(v.w); }\n"
+          "static float4 d3d9_dz(float4 v) { return v / v.z; }\n"   /* D3DSPSM_DZ: divide by z */
+          "static float4 d3d9_dw(float4 v) { return v / v.w; }\n"   /* D3DSPSM_DW: divide by w */
           "static float4 d3d9_not(float4 v) { return select(float4(0.0f), float4(1.0f), !bool4(v)); }\n"
+          /* Predicate registers are bool4: the numeric float4 overload cannot
+           * accept p# with D3DSPSM_NOT, so MSL overload resolution needs this. */
+          "static bool4 d3d9_not(bool4 v) { return !v; }\n"
           "static float4 d3d9_lit(float4 v) {\n"
           "    float a = (v.x > 0.0f) ? v.y : 0.0f;\n"
           "    float b = (v.x > 0.0f) ? pow(max(v.z, 0.0f), v.w) : 0.0f;\n"
@@ -729,11 +800,24 @@ static void emit_preamble(ctx_t *c) {
           "}\n"
           "static float4 d3d9_mat3x2(float4 v, constant float4 *m) {\n"
           "    return float4(dot(v.xyz, m[0].xyz), dot(v.xyz, m[1].xyz), 0.0f, 1.0f);\n"
+          "}\n"
+          /* Metal's sample(..., bias()) does not move between mip levels in the
+           * backend used here. Compute the D3D9 implicit LOD explicitly and
+           * apply the texldb bias as a level selection instead. The base LOD is
+           * clamped to zero before the bias, matching D3D9's 2x2 texture
+           * sampling: a flat coordinate samples level 0, bias +1 level 1. */
+          "static float d3d9_bias_lod_2d(texture2d<float> t, float2 uv, float bias) {\n"
+          "    float2 dx = dfdx(uv), dy = dfdy(uv);\n"
+          "    float2 dim = float2(float(t.get_width()), float(t.get_height()));\n"
+          "    float d = max(max(abs(dx.x), abs(dy.x)) * dim.x,\n"
+          "                  max(abs(dx.y), abs(dy.y)) * dim.y);\n"
+          "    return max(log2(max(d, 1e-20f)), 0.0f) + bias;\n"
           "}\n\n");
 
     if (c->ps) {
         sb(b, "struct PS_IN {\n"
               "    float4 pos [[position]];\n"
+              "    bool front_face [[front_facing]];\n"
               "    float4 color0 [[user(color0)]];\n"
               "    float4 color1 [[user(color1)]];\n");
         for (int i = 0; i < 8; i++) sb(b, "    float4 uv%d [[user(uv%d)]];\n", i, i);
@@ -742,6 +826,11 @@ static void emit_preamble(ctx_t *c) {
         sb(b, "static PS_OUT d3d9_pack(thread D3D9REGS &s) {\n"
               "    PS_OUT o; o.color0 = s.oC[0]; return o;\n}\n\n");
     } else {
+        /* The backend assigns vertex declaration elements to v# by these
+         * semantics (public D3D9: matched by usage and usage index). */
+        for (int i = 0; i < 16; i++)
+            if (c->vs_in_dcl[i])
+                sb(b, "// D3D9_VS_INPUT %d %u %u\n", i, c->vs_in_usage[i], c->vs_in_index[i]);
         sb(b, "struct VS_IN {\n");
         for (int i = 0; i < 16; i++) sb(b, "    float4 v%d [[attribute(%d)]];\n", i, i);
         sb(b, "};\nstruct VS_OUT {\n"
@@ -749,11 +838,23 @@ static void emit_preamble(ctx_t *c) {
               "    float4 color0 [[user(color0)]];\n"
               "    float4 color1 [[user(color1)]];\n");
         for (int i = 0; i < 8; i++) sb(b, "    float4 uv%d [[user(uv%d)]];\n", i, i);
+        /* A pixel shader's v# input registers are the vertex shader's oT#
+         * outputs. Metal matches [[user()]] semantics by NAME, so publish
+         * both spellings; otherwise PS `v1` cannot sample a VS texcoord. */
+        for (int i = 0; i < 16; i++) sb(b, "    float4 v%d [[user(v%d)]];\n", i, i);
         sb(b, "    float clip_distance [[clip_distance]] [6];\n");
         sb(b, "};\n");
         sb(b, "static VS_OUT d3d9_pack(thread D3D9REGS &s, constant D3D9Clip& clip) {\n"
               "    VS_OUT o; o.pos = s.oPos; o.color0 = s.oD[0]; o.color1 = s.oD[1];\n");
         for (int i = 0; i < 8; i++) sb(b, "    o.uv%d = s.oT[%d];\n", i, i);
+        for (int i = 0; i < 16; i++) sb(b, "    o.v%d = s.oT[%d];\n", i, i);
+        for (int i = 0; i < 12; i++) {
+            if (!c->vs_out_dcl[i]) continue;
+            uint8_t u = c->vs_out_usage[i], idx = c->vs_out_index[i];
+            if (u == 0 && idx == 0) sb(b, "    o.pos = s.oT[%d];\n", i);
+            else if (u == 10 && idx < 2) sb(b, "    o.color%u = s.oT[%d];\n", idx, i);
+            else if (u == 5 && idx < 8) sb(b, "    o.uv%u = s.oT[%d];\n", idx, i);
+        }
         sb(b, "    for (uint i = 0u; i < 6u; ++i)\n"
               "        o.clip_distance[i] = ((clip.mask.x & (1u << i)) != 0u) ? dot(clip.planes[i], s.oPos) : 1.0f;\n");
         sb(b, "    return o;\n}\n\n");
@@ -834,6 +935,15 @@ static int first_pass(ctx_t *c, const uint32_t *tokens, uint32_t n) {
                  i, op, c->ps ? "ps" : "vs", c->major, c->minor);
             return -1;
         }
+        /* Vertex texture fetch (texldl in vs_3_0 with s0..s15 /
+         * D3DVERTEXTEXTURESAMPLER0..3) would need Metal vertex-texture
+         * binding. The backend only binds fragment textures, so emitting a
+         * sampler here would silently read an unbound texture. Reject it
+         * with a clear translation error instead of a false OK. */
+        if (!c->ps && (uint16_t)op == D3DSIO_TEXLDL) {
+            fail(c, "token %u: vertex texture fetch is not supported (no vertex texture binding)", i);
+            return -1;
+        }
         opinfo_t info = effective_op_info(c, (uint16_t)op);
         int predicated = (tok & D3DSHADER_INSTRUCTION_PREDICATED) ? 1 : 0;
         uint32_t count = operand_count(c, tokens, n, i, &info, predicated);
@@ -862,6 +972,20 @@ static int first_pass(ctx_t *c, const uint32_t *tokens, uint32_t n) {
                 c->samplers_mask |= 1u << d.num;
             } else if (d.type == D3DSPR_INPUT) {
                 c->inputs_mask |= 1u << d.num;
+                if (!c->ps && d.num < 16) {
+                    c->vs_in_dcl[d.num] = 1;
+                    c->vs_in_usage[d.num] = (uint8_t)(tokens[i + 1] & 0x1Fu);
+                    c->vs_in_index[d.num] = (uint8_t)((tokens[i + 1] >> 16) & 0x0Fu);
+                }
+                if (c->ps && d.num < 16) {
+                    c->ps_in_dcl[d.num] = 1;
+                    c->ps_in_usage[d.num] = (uint8_t)(tokens[i + 1] & 0x1Fu);
+                    c->ps_in_index[d.num] = (uint8_t)((tokens[i + 1] >> 16) & 0x0Fu);
+                }
+            } else if (!c->ps && d.type == 6u /* D3DSPR_TEXCRDOUT / OUTPUT */ && d.num < 12) {
+                c->vs_out_dcl[d.num] = 1;
+                c->vs_out_usage[d.num] = (uint8_t)(tokens[i + 1] & 0x1Fu);
+                c->vs_out_index[d.num] = (uint8_t)((tokens[i + 1] >> 16) & 0x0Fu);
             }
         }
         if (c->ps && c->major == 1 && uses_implicit_sampler((uint16_t)op)) {
@@ -937,6 +1061,7 @@ static int compare_expr(uint32_t mode, const char *a, const char *b, char *out, 
 }
 
 static int sampler_expr(ctx_t *c, uint32_t num, const char *uv, uint32_t flags,
+                        int is_lod, int is_grad, const char *gradx, const char *grady,
                         char *out, size_t n) {
     if (!(c->samplers_mask & (1u << num))) {
         fail(c, "token %u: sampler s%u used without dcl_s#", c->cur_token, num);
@@ -949,10 +1074,30 @@ static int sampler_expr(ctx_t *c, uint32_t num, const char *uv, uint32_t flags,
     else if (flags & D3DSI_TEXLD_PROJECT) snprintf(coord, sizeof(coord), "((%s).xy / (%s).w)", uv, uv);
     else snprintf(coord, sizeof(coord), "(%s).xy", uv);
 
-    if (flags & D3DSI_TEXLD_BIAS)
-        snprintf(out, n, "tex%u.sample(samp%u, %s, float4(0.0f).x)", num, num, coord);
-    else
+    if (is_lod) {
+        snprintf(out, n, "tex%u.sample(samp%u, %s, level((%s).w))", num, num, coord, uv);
+    } else if (is_grad) {
+        if (kind == 1)
+            snprintf(out, n, "tex%u.sample(samp%u, %s, gradient2d(float2((%s).x, 0.0f), float2((%s).x, 0.0f)))",
+                     num, num, coord, gradx, grady);
+        else if (kind == 3)
+            snprintf(out, n, "tex%u.sample(samp%u, %s, gradientcube((%s).xyz, (%s).xyz))",
+                     num, num, coord, gradx, grady);
+        else if (kind == 4)
+            snprintf(out, n, "tex%u.sample(samp%u, %s, gradient3d((%s).xyz, (%s).xyz))",
+                     num, num, coord, gradx, grady);
+        else
+            snprintf(out, n, "tex%u.sample(samp%u, %s, gradient2d((%s).xy, (%s).xy))",
+                     num, num, coord, gradx, grady);
+    } else if (flags & D3DSI_TEXLD_BIAS) {
+        if (kind == 1 || kind == 3 || kind == 4)
+            snprintf(out, n, "tex%u.sample(samp%u, %s, bias((%s).w))", num, num, coord, uv);
+        else
+            snprintf(out, n, "tex%u.sample(samp%u, %s, level(max(d3d9_bias_lod_2d(tex%u, %s, (%s).w), 0.0f)))",
+                     num, num, coord, num, coord, uv);
+    } else {
         snprintf(out, n, "tex%u.sample(samp%u, %s)", num, num, coord);
+    }
     return 0;
 }
 
@@ -1003,14 +1148,24 @@ static int emit_one(ctx_t *c, const uint32_t *tokens, uint32_t idx,
     uint32_t pos = idx + 1;
     for (uint32_t k = 0; k < info->ndst; k++) {
         d[k] = parse_operand(tokens[pos++], 1);
-        if (d[k].rel && c->major >= 2) pos++;  /* SM2+ relative address token */
+        if (d[k].rel && rel_token_follows(c, tokens, UINT32_MAX, pos)) {
+            uint32_t rtok = tokens[pos++];
+            operand_t rel_op = parse_operand(rtok, 0);
+            d[k].rel_type = rel_op.type;
+            d[k].rel_num = rel_op.num;
+        }
     }
     if (tok & D3DSHADER_INSTRUCTION_PREDICATED) {
         pos++;  /* predicate register token (handled by emit_range) */
     }
     for (uint32_t k = 0; k < info->nsrc; k++) {
         s[k] = parse_operand(tokens[pos++], 0);
-        if (s[k].rel && c->major >= 2) pos++;  /* SM2+ relative address token */
+        if (s[k].rel && rel_token_follows(c, tokens, UINT32_MAX, pos)) {
+            uint32_t rtok = tokens[pos++];
+            operand_t rel_op = parse_operand(rtok, 0);
+            s[k].rel_type = rel_op.type;
+            s[k].rel_num = rel_op.num;
+        }
     }
 
     char a[256], b[256], e[512], cmpe[256], name[96];
@@ -1348,21 +1503,48 @@ static int emit_one(ctx_t *c, const uint32_t *tokens, uint32_t idx,
     case D3DSIO_TEXM3x3: {
         operand_t uvop = info->nsrc ? s[0] : dest_as_source(&d[0]);
         if (src_expr(c, &uvop, a, sizeof(a)) != 0) return -1;
+        /* Public ps_1_x semantics: texreg2ar looks up with (alpha, red) of
+         * the source register, texreg2gb with (green, blue). Using .xy for
+         * them read colour lookup tables at the wrong place. */
+        if (info->op == D3DSIO_TEXREG2AR || info->op == D3DSIO_TEXREG2GB) {
+            char reg[sizeof(a)];
+            snprintf(reg, sizeof(reg), "%s", a);
+            int ar = info->op == D3DSIO_TEXREG2AR;
+            if (snprintf(a, sizeof(a), "float4((%s).%c, (%s).%c, 0.0f, 1.0f)",
+                         reg, ar ? 'w' : 'y', reg, ar ? 'x' : 'z') >= (int)sizeof(a))
+                return -1;
+        }
         uint32_t sampler;
         if (texture_sampler(c, info, &d[0], s, &sampler) != 0) return -1;
         if (sampler_expr(c, sampler, a, tok & (D3DSI_TEXLD_PROJECT | D3DSI_TEXLD_BIAS),
-                         e, sizeof(e)) != 0) return -1;
-        if (assign(c, t, &d[0], e) != 0) return -1;
+                         0, 0, NULL, NULL, e, sizeof(e)) != 0) return -1;
+        if (assign_texture(c, t, &d[0], e, idx) != 0) return -1;
         break;
     }
-    case D3DSIO_TEXLDL:
-    case D3DSIO_TEXLDD: {
+    case D3DSIO_TEXLDL: {
         if (src_expr(c, &s[0], a, sizeof(a)) != 0) return -1;
         uint32_t sampler;
         if (texture_sampler(c, info, &d[0], s, &sampler) != 0) return -1;
+        /* The public TEXLDL opcode is shared by texldl (explicit LOD in w),
+         * texldp (projective divide) and texldb (LOD bias). Only texldl uses
+         * the w component as a level; treating the other two spellings as a
+         * level samples a mip instead of applying the requested addressing. */
+        uint32_t flags = tok & (D3DSI_TEXLD_PROJECT | D3DSI_TEXLD_BIAS);
+        if (sampler_expr(c, sampler, a, flags, flags ? 0 : 1,
+                         0, NULL, NULL, e, sizeof(e)) != 0) return -1;
+        if (assign_texture(c, t, &d[0], e, idx) != 0) return -1;
+        break;
+    }
+    case D3DSIO_TEXLDD: {
+        if (src_expr(c, &s[0], a, sizeof(a)) != 0) return -1;
+        char gradx[256], grady[256];
+        if (src_expr(c, &s[1], gradx, sizeof(gradx)) != 0) return -1;
+        if (src_expr(c, &s[2], grady, sizeof(grady)) != 0) return -1;
+        uint32_t sampler;
+        if (texture_sampler(c, info, &d[0], s, &sampler) != 0) return -1;
         if (sampler_expr(c, sampler, a, tok & (D3DSI_TEXLD_PROJECT | D3DSI_TEXLD_BIAS),
-                         e, sizeof(e)) != 0) return -1;
-        if (assign(c, t, &d[0], e) != 0) return -1;
+                         0, 1, gradx, grady, e, sizeof(e)) != 0) return -1;
+        if (assign_texture(c, t, &d[0], e, idx) != 0) return -1;
         break;
     }
     case D3DSIO_TEXM3x2PAD:
@@ -1460,6 +1642,27 @@ static int emit_sub(ctx_t *c, const uint32_t *tokens, uint32_t token_count, uint
 }
 
 /* ---- Public entry point -------------------------------------------------- */
+int d3d9_shader_pair_valid(uint32_t vs_major, uint32_t ps_major,
+                           char *err_msg, size_t err_max) {
+    /* Public D3D9 SM3 rule: vs_3_0/ps_3_0 may not be mixed with any other
+     * shader version or with the fixed-function pipeline. major 0 denotes
+     * the fixed-function pipeline (a null shader handle). */
+    if ((vs_major == 0 || ps_major == 0) && (vs_major >= 3 || ps_major >= 3)) {
+        if (err_msg && err_max)
+            snprintf(err_msg, err_max,
+                     "shader model 3 cannot be paired with the fixed-function pipeline");
+        return 0;
+    }
+    if ((vs_major >= 3) != (ps_major >= 3)) {
+        if (err_msg && err_max)
+            snprintf(err_msg, err_max,
+                     "vs_%u and ps_%u cannot be mixed (vs_3_0 requires ps_3_0)",
+                     vs_major, ps_major);
+        return 0;
+    }
+    return 1;
+}
+
 int d3d9_translate_shader_to_msl(const uint32_t *tokens,
                                  uint32_t token_count,
                                  int is_pixel_shader,
@@ -1481,7 +1684,9 @@ int d3d9_translate_shader_to_msl(const uint32_t *tokens,
     if ((ver_type != 0xFFFEu && ver_type != 0xFFFFu) ||
         maj < 1 || maj > 3 ||
         (maj == 1 && min < 1) || (maj == 1 && min > 4) ||
-        (maj > 1 && min > 1) ||
+        /* 2.x tokens other than 2.0/2.1 are the extended profiles (ps_2_a/b,
+         * vs_2_a): the same instruction encoding as shader model 2. */
+        (maj == 3 && min > 1) ||
         (ver_type == 0xFFFFu ? 1 : 0) != (is_pixel_shader ? 1 : 0)) {
         out_msl[0] = '\0';
         if (err_msg && err_max)
@@ -1496,7 +1701,7 @@ int d3d9_translate_shader_to_msl(const uint32_t *tokens,
     c.out.cap = out_max;
     c.ps = is_pixel_shader ? 1 : 0;
     c.major = maj;
-    c.minor = min;
+    c.minor = (maj == 2 && min > 1) ? 1 : min;   /* 2.x: opcode rules of 2.1 */
 
     if (first_pass(&c, tokens, token_count) != 0) goto fail;
     emit_preamble(&c);
@@ -1507,7 +1712,8 @@ int d3d9_translate_shader_to_msl(const uint32_t *tokens,
                "          constant float4 *c [[buffer(1)]],\n"
                "          constant int4 *ci [[buffer(2)]],\n"
                "          constant bool4 *cb [[buffer(3)]],\n"
-"          constant D3D9Clip& clip [[buffer(4)]]",
+"          constant D3D9Clip& clip [[buffer(4)]],\n"
+"          constant D3D9Fog& fog [[buffer(5)]]",
        c.ps ? "fragment PS_OUT" : "vertex VS_OUT", c.ps ? "ps" : "vs", c.ps ? "PS" : "VS");
     for (unsigned k = 0; k < 16; k++) {
         if (c.samplers_mask & (1u << k))
@@ -1517,13 +1723,26 @@ int d3d9_translate_shader_to_msl(const uint32_t *tokens,
     }
     sb(&c.out, ") {\n");
     if (c.ps) sb(&c.out, "    (void)clip;\n");
+    else sb(&c.out, "    (void)fog;\n");
     sb(&c.out, "    D3D9REGS s;\n"
                "    for (int i = 0; i < 16; ++i) {\n"
                "        s.r[i] = float4(0.0f); s.o[i] = float4(0.0f);\n"
                "        s.aL[i] = int4(0); s.ci[i] = int4(0); s.cb[i] = bool4(false);\n"
                "    }\n");
+    /* Below ps_3_0 the input registers v0/v1 are always the diffuse and
+     * specular colours (a ps_2_x `dcl v#` carries no usage), so they read
+     * color0/color1 whether or not they are declared. */
     for (int i = 0; i < 16; i++)
-        sb(&c.out, "    s.v[%d] = in.v%d;\n", i, i);
+        if (c.ps && c.major < 3 && i < 2) {
+            sb(&c.out, "    s.v[%d] = in.color%d;\n", i, i);
+        } else if (c.ps && c.ps_in_dcl[i]) {
+            uint8_t u = c.ps_in_usage[i], idx = c.ps_in_index[i];
+            if (u == 10 && idx < 2) sb(&c.out, "    s.v[%d] = in.color%u;\n", i, idx);
+            else if (u == 5 && idx < 8) sb(&c.out, "    s.v[%d] = in.uv%u;\n", i, idx);
+            else sb(&c.out, "    s.v[%d] = in.v%d;\n", i, i);
+        } else {
+            sb(&c.out, "    s.v[%d] = in.v%d;\n", i, i);
+        }
     /* t# is the pixel shader's texture-coordinate input: t0 is TEXCOORD0.
      * It is a real float4, not a cast of the vertex shader's integer a0. */
     for (int i = 0; i < 8; i++) {
@@ -1536,8 +1755,11 @@ int d3d9_translate_shader_to_msl(const uint32_t *tokens,
                "    for (int i = 0; i < 4; ++i) s.p[i] = bool4(false);\n"
                "    s.oPos = float4(0.0f, 0.0f, 0.0f, 1.0f);\n"
                "    s.oFog = float4(0.0f); s.oPts = float4(0.0f); s.oDepth = float4(0.0f);\n"
-               "    s.a0 = int4(0); s.vFace = float4(0.0f);\n"
-               "    s.vPos = %s;\n", c.ps ? "in.pos" : "float4(0.0f)");
+               "    s.a0 = int4(0);\n"
+               "    s.vFace = %s;\n"
+               "    s.vPos = %s;\n",
+               c.ps ? "in.front_face ? float4(1.0f) : float4(-1.0f)" : "float4(0.0f)",
+               c.ps ? "in.pos" : "float4(0.0f)");
 
     /* main(): all instructions up to the first LABEL (or END). */
     uint32_t main_end = token_count;
@@ -1552,8 +1774,29 @@ int d3d9_translate_shader_to_msl(const uint32_t *tokens,
         if (count == UINT32_MAX) { c.failed = 1; snprintf(c.err, sizeof(c.err), "token %u: instruction overruns bytecode", i); goto fail; }
         i += 1 + count;
     }
+    size_t body_start = c.out.len;
     if (emit_range(&c, tokens, 1, main_end, 0) != 0) goto fail;
-    sb(&c.out, c.ps ? "    return d3d9_pack(s);\n}\n\n" : "    return d3d9_pack(s, clip);\n}\n\n");
+    if (c.ps) {
+        /* Public ps_1_x rule: the colour output is register r0 (ps_2_0 and
+         * later write oC0 themselves). Without this every ps_1_x shader
+         * returned black. */
+        if (c.major < 2 && !(c.out.buf && body_start <= c.out.len &&
+                             strstr(c.out.buf + body_start, "s.oC[0]")))
+            sb(&c.out, "    s.oC[0] = s.r[0];\n");   /* unless the shader wrote oC0 itself */
+        /* Public D3D9 fog: oFog from the VS is the distance, FOGSTART/FOGEND
+         * give the linear ramp, FOGCOLOR the destination colour. An enabled
+         * state has end>start (linear) or density>0 (exponential). */
+        sb(&c.out, "    if (fog.end > fog.start) {\n"
+                   "        float f = clamp((fog.end - fog.pad) / max(fog.end - fog.start, 1e-6f), 0.0f, 1.0f);\n"
+                   "        s.oC[0] = float4(mix(fog.color.rgb, s.oC[0].rgb, f), s.oC[0].a);\n"
+                   "    } else if (fog.density > 0.0f) {\n"
+                   "        float f = clamp(exp(-fog.density * fog.pad), 0.0f, 1.0f);\n"
+                   "        s.oC[0] = float4(mix(fog.color.rgb, s.oC[0].rgb, f), s.oC[0].a);\n"
+                   "    }\n"
+                   "    return d3d9_pack(s);\n}\n\n");
+    } else {
+        sb(&c.out, "    return d3d9_pack(s, clip);\n}\n\n");
+    }
 
     /* Subroutine definitions (after main so forward calls see prototypes). */
     for (uint32_t i = 1; i < token_count; ) {

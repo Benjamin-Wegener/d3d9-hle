@@ -93,7 +93,8 @@ static void mock_set_sampler(uint32_t stage, void *tex) {
 }
 static void mock_set_rs(uint32_t blend, uint32_t src, uint32_t dst, uint32_t ze,
                         uint32_t zw, uint32_t zf, uint32_t cm, uint32_t sc,
-                        const int32_t rect[4]) {
+                        const int32_t rect[4], uint32_t cwm) {
+    (void)cwm;
     (void)ze; (void)zw; (void)zf; (void)cm; (void)rect;
     g_rs_pushes++; g_blend = blend; g_src = src; g_dst = dst; g_scissor_en = sc;
 }
@@ -326,7 +327,6 @@ int main(void) {
     set_rs(dev, 20, 6);           /* D3DRS_DESTBLEND (pixel) */
     set_rs(dev, 174, 1);          /* D3DRS_SCISSORTESTENABLE (pixel) */
     set_rs(dev, 137, 1);          /* D3DRS_LIGHTING (vertex) */
-    set_vp(dev, 111); set_scissor(dev, 17);
     set_tss(dev, 0, 7); set_sampler(dev, 0, 2);
     set_proj(dev, 2.5f);
     set_fvf(dev, 0x100);
@@ -336,6 +336,9 @@ int main(void) {
     set_tex(dev, tex, 0);
     set_stream(dev, vb, 8, 24); set_freq(dev, 4); set_indices(dev, ib);
     set_rt(dev, rt);
+    /* SetRenderTarget resets viewport and scissor to the whole target
+     * (public D3D9 docs), so they are set after it. */
+    set_vp(dev, 111); set_scissor(dev, 17);
 
     /* ---- type validation ---- */
     uint32_t *pBad = (uint32_t *)hle_alloc(4); *pBad = 0xDEADBEEFu;
@@ -355,8 +358,11 @@ int main(void) {
         uint32_t a[2] = { all, A(pGot) };
         call("IDirect3DStateBlock9::GetDevice", 2, a) == D3D_OK && *pGot == dev;
     }));
+    /* Textures, streams and index buffers: the program, the device binding
+     * (SetTexture/SetStreamSource/SetIndices AddRef, public D3D9 docs) and
+     * the block. Shaders and the declaration: the program and the block. */
     ok("capture AddRefs every held resource",
-        REF(vb) == 2 && REF(ib) == 2 && REF(tex) == 2 &&
+        REF(vb) == 3 && REF(ib) == 3 && REF(tex) == 3 &&
         REF(vs) == 2 && REF(ps) == 2 && REF(decl) == 2);
     ok("render target is not state-block state: not held", REF(rt) == 1);
 
@@ -401,8 +407,8 @@ int main(void) {
         g_vsf0 == 1.0f && g_psf0 == 5.0f);
     ok("Apply pushed sampler/render target to backend",
         g_sampler_pushes > 0 && g_rt_pushes > 0);
-    ok("apply does not change held refcounts",
-        REF(vb) == 2 && REF(ib) == 2 && REF(tex) == 2);
+    ok("apply binds again: the device holds its reference once more",
+        REF(vb) == 3 && REF(ib) == 3 && REF(tex) == 3);
 
     /* ---- recapture: old references are dropped, new ones held ---- */
     set_stream(dev, 0, 0, 0); set_indices(dev, 0); set_tex(dev, 0, 0);
@@ -434,7 +440,8 @@ int main(void) {
     set_stream(dev, vb, 4, 20); set_freq(dev, 7); set_indices(dev, ib);
     uint32_t vertex = create_sb(dev, D3DSBT_VERTEXSTATE);
     ok("CreateStateBlock(VERTEXSTATE) returns a block", vertex != 0);
-    ok("VERTEX block holds stream/index references", REF(vb) == 2 && REF(ib) == 2);
+    /* program + device binding + block */
+    ok("VERTEX block holds stream/index references", REF(vb) == 3 && REF(ib) == 3);
     set_vsf(dev, 0, 30.0f); set_psf(dev, 0, 40.0f);
     set_stream(dev, 0, 0, 0); set_freq(dev, 0); set_indices(dev, 0);
     ok("Apply(VERTEXSTATE) hr == 0", apply_sb(vertex) == D3D_OK);
@@ -445,8 +452,9 @@ int main(void) {
         D->streams[0].stride == 20 && D->streams[0].freq == 7 &&
         D->indices == ib);
     release_sb(vertex);
+    /* Apply bound them again, so the device keeps its own reference. */
     ok("releasing VERTEX block drops stream/index references",
-        REF(vb) == 1 && REF(ib) == 1);
+        REF(vb) == 2 && REF(ib) == 2);
 
     /* ---- Begin/EndStateBlock ---- */
     set_rs(dev, 27, 0);
@@ -662,8 +670,10 @@ int main(void) {
         apply_sb(rec);
         ok("Capture updated the recorded state, not the others", D->render_states[27] == 6 && D->render_states[19] == 1);
         release_sb(rec);
-        ok("releasing the recorded block drops its texture reference", REF(tex) == tex_ref0);
+        /* Apply bound the texture at stage 1, which keeps the device's reference. */
+        ok("releasing the recorded block drops its texture reference", REF(tex) == tex_ref0 + 1);
         set_tex(dev, 0, 1);
+        ok("unbinding the texture drops the device's reference", REF(tex) == tex_ref0);
 
         /* An empty recording is a valid, empty block. */
         call("IDirect3DDevice9::BeginStateBlock", 1, (uint32_t[]){ dev });

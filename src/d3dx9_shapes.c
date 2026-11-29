@@ -1,4 +1,5 @@
 #include <stdio.h>
+#include "d3d9_hle.h"
 #include <stdlib.h>
 #include <string.h>
 #include <math.h>
@@ -28,7 +29,7 @@ void s_D3DXCreateBox(void) {
     memcpy(&w,&wb,4); memcpy(&h,&hb,4); memcpy(&d,&db,4);
     uint32_t ppMesh = A32(4);
     uint32_t ppAdj = A32(5);
-    if (!dev || !ppMesh || !(w >= 0.0f) || !(h >= 0.0f) || !(d >= 0.0f)) { RET(D3DERR_INVALIDCALL, 6); return; }
+    if (!dev || !ppMesh || !(w >= 0.0f) || !(h >= 0.0f) || !(d >= 0.0f)) { FAIL_RET(D3DERR_INVALIDCALL, 6); return; }
     uint32_t obj = make_mesh(dev, 24, 12);
     if (!obj) { RET(0x8007000Eu /*E_OUTOFMEMORY*/, 6); return; }
     float *v; uint16_t *idx;
@@ -64,10 +65,10 @@ void s_D3DXCreateSphere(void) {
     float radius; uint32_t rb=A32(1); memcpy(&radius,&rb,4);
     uint32_t slices=A32(2), stacks=A32(3);
     uint32_t ppMesh=A32(4); uint32_t ppAdj=A32(5);
-    if (!dev || !ppMesh || !(radius >= 0.0f) || slices < 3 || stacks < 3) { RET(D3DERR_INVALIDCALL, 6); return; }
+    if (!dev || !ppMesh || !(radius >= 0.0f) || slices < 3 || stacks < 3) { FAIL_RET(D3DERR_INVALIDCALL, 6); return; }
     uint32_t nverts = (stacks+1u)*(slices+1u);
     uint32_t nfaces = stacks*slices*2u;
-    if (nverts > 0xFFFFu) { RET(D3DERR_INVALIDCALL, 6); return; }
+    if (nverts > 0xFFFFu) { FAIL_RET(D3DERR_INVALIDCALL, 6); return; }
     uint32_t obj = make_mesh(dev, nverts, nfaces);
     if (!obj) { RET(0x8007000Eu /*E_OUTOFMEMORY*/, 6); return; }
     float *v; uint16_t *idx;
@@ -107,13 +108,13 @@ void s_D3DXCreateCylinder(void) {
     uint32_t slices=A32(4), stacks=A32(5);
     uint32_t ppMesh=A32(6); uint32_t ppAdj=A32(7);
     if (!dev || !ppMesh || !(r1 >= 0.0f) || !(r2 >= 0.0f) || !(len >= 0.0f) || slices < 3 || stacks < 1) {
-        RET(D3DERR_INVALIDCALL, 8); return;
+        FAIL_RET(D3DERR_INVALIDCALL, 8); return;
     }
     uint32_t body_verts = (stacks+1u)*(slices+1u);
     uint32_t cap_verts = 1u + slices; /* center + ring */
     uint32_t nverts = body_verts + 2u*cap_verts;
     uint32_t nfaces = stacks*slices*2u + 2u*slices;
-    if (nverts > 0xFFFFu) { RET(D3DERR_INVALIDCALL, 8); return; }
+    if (nverts > 0xFFFFu) { FAIL_RET(D3DERR_INVALIDCALL, 8); return; }
     uint32_t obj = make_mesh(dev, nverts, nfaces);
     if (!obj) { RET(0x8007000Eu /*E_OUTOFMEMORY*/, 8); return; }
     float *v; uint16_t *idx;
@@ -183,11 +184,11 @@ void s_D3DXCreateTorus(void) {
     uint32_t sides=A32(3), rings=A32(4);
     uint32_t ppMesh=A32(5); uint32_t ppAdj=A32(6);
     if (!dev || !ppMesh || !(ir >= 0.0f) || !(orr >= 0.0f) || sides < 3 || rings < 3) {
-        RET(D3DERR_INVALIDCALL, 7); return;
+        FAIL_RET(D3DERR_INVALIDCALL, 7); return;
     }
     uint32_t nverts = (rings+1u)*(sides+1u);
     uint32_t nfaces = rings*sides*2u;
-    if (nverts > 0xFFFFu) { RET(D3DERR_INVALIDCALL, 7); return; }
+    if (nverts > 0xFFFFu) { FAIL_RET(D3DERR_INVALIDCALL, 7); return; }
     uint32_t obj = make_mesh(dev, nverts, nfaces);
     if (!obj) { RET(0x8007000Eu /*E_OUTOFMEMORY*/, 7); return; }
     float *v; uint16_t *idx;
@@ -230,7 +231,7 @@ void s_D3DXComputeBoundingBox(void) {
     uint32_t stride = A32(2);
     uint32_t pMin = A32(3);
     uint32_t pMax = A32(4);
-    if (!pv || !pMin || !pMax || stride < 12u) { RET(D3DERR_INVALIDCALL, 5); return; }
+    if (!pv || !pMin || !pMax || stride < 12u) { FAIL_RET(D3DERR_INVALIDCALL, 5); return; }
     float *v = (float *)hle_ptr(pv);
     float minx=1e30f,miny=1e30f,minz=1e30f, maxx=-1e30f,maxy=-1e30f,maxz=-1e30f;
     for (uint32_t i=0; i<n; i++) {
@@ -250,7 +251,7 @@ void s_D3DXComputeBoundingSphere(void) {
     uint32_t stride = A32(2);
     uint32_t pCenter = A32(3);
     uint32_t pRadius = A32(4);
-    if (!pv || !pCenter || !pRadius || stride < 12u || n==0) { RET(D3DERR_INVALIDCALL, 5); return; }
+    if (!pv || !pCenter || !pRadius || stride < 12u || n==0) { FAIL_RET(D3DERR_INVALIDCALL, 5); return; }
     float *v = (float *)hle_ptr(pv);
     float cx=0,cy=0,cz=0;
     for (uint32_t i=0; i<n; i++) { float *p=(float *)((uint8_t *)v+(size_t)i*stride); cx+=p[0]; cy+=p[1]; cz+=p[2]; }

@@ -103,6 +103,10 @@ the reference, add a test with hand-computed expected values for every
 behaviour you change, and do not paste code from Microsoft binaries, Wine or any
 other source with an incompatible licence.
 
+## Test game
+
+[A Game With Roads in the Sky](https://github.com/Benjamin-Wegener/a-game-with-roads-in-the-sky) is a small 3D game built on this library to exercise Direct3D 9 effects.
+
 ## Licence
 
 Apache License 2.0, see `LICENSE`. Parts derived from pcrecomp are also

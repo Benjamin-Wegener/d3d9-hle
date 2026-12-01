@@ -545,6 +545,22 @@ void dev9_Reset(void) {
             ctx->texture_stage_states[st][ty] = 0;
     for (int st = 0; st < MAX_TEXTURE_STAGES; st++)
         ctx->texture_stage_states[st][32] = 0xFFFFFFFFu;
+    /* Public D3D9 texture-stage argument defaults (D3DTEXTURESTAGESTATETYPE /
+     * "Saving pixel states with a state block"): COLORARG1 and ALPHAARG1 are
+     * D3DTA_TEXTURE, every other argument is D3DTA_CURRENT.  COLOROP/ALPHAOP
+     * stay 0 here and are resolved to MODULATE/SELECTARG1 (stage 0) or DISABLE
+     * when the fixed-function descriptor is built.  Leaving the args at 0
+     * (D3DTA_DIFFUSE) instead made an app that never touched them modulate by
+     * the diffuse colour rather than the texture. */
+    for (int st = 0; st < MAX_TEXTURE_STAGES; st++) {
+        ctx->texture_stage_states[st][D3DTSS_COLORARG1] = D3D9_TA_TEXTURE; /* 2 */
+        ctx->texture_stage_states[st][D3DTSS_ALPHAARG1] = D3D9_TA_TEXTURE; /* 5 */
+        ctx->texture_stage_states[st][D3DTSS_COLORARG2] = D3D9_TA_CURRENT; /* 3 */
+        ctx->texture_stage_states[st][D3DTSS_ALPHAARG2] = D3D9_TA_CURRENT; /* 6 */
+        ctx->texture_stage_states[st][26] = D3D9_TA_CURRENT; /* COLORARG0 */
+        ctx->texture_stage_states[st][27] = D3D9_TA_CURRENT; /* ALPHAARG0 */
+        ctx->texture_stage_states[st][28] = D3D9_TA_CURRENT; /* RESULTARG */
+    }
     for (int t = 0; t < 512; t++) {
         for (int i = 0; i < 4; i++)
             for (int j = 0; j < 4; j++)

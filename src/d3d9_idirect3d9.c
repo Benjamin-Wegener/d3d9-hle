@@ -1,5 +1,6 @@
 #include "d3d9_internal.h"
 #include "d3d9_caps.h"
+#include "d3d9_ffp.h"
 
 /* =========================================================================
  * IDirect3D9 Implementation
@@ -252,6 +253,21 @@ void d9_CreateDevice(void) {
             ctx->texture_stage_states[st][ty] = 0;
     for (int st = 0; st < MAX_TEXTURE_STAGES; st++)
         ctx->texture_stage_states[st][32] = 0xFFFFFFFFu;
+    /* Public D3D9 texture-stage argument defaults (D3DTEXTURESTAGESTATETYPE):
+     * COLORARG1 (2) and ALPHAARG1 (5) are D3DTA_TEXTURE; COLORARG2 (3),
+     * ALPHAARG2 (6), COLORARG0 (26), ALPHAARG0 (27) and RESULTARG (28) are
+     * D3DTA_CURRENT.  D3DTA_DIFFUSE is 0, so leaving the args zero-filled made
+     * an untouched stage modulate by the diffuse colour instead of the texture
+     * (and an explicit D3DTA_DIFFUSE was indistinguishable from "unset"). */
+    for (int st = 0; st < MAX_TEXTURE_STAGES; st++) {
+        ctx->texture_stage_states[st][2] = D3D9_TA_TEXTURE;
+        ctx->texture_stage_states[st][5] = D3D9_TA_TEXTURE;
+        ctx->texture_stage_states[st][3] = D3D9_TA_CURRENT;
+        ctx->texture_stage_states[st][6] = D3D9_TA_CURRENT;
+        ctx->texture_stage_states[st][26] = D3D9_TA_CURRENT;
+        ctx->texture_stage_states[st][27] = D3D9_TA_CURRENT;
+        ctx->texture_stage_states[st][28] = D3D9_TA_CURRENT;
+    }
 
     /* Allocate device COM object in guest memory */
     uint32_t o = hle_com_new(g_vt_device9, 16);

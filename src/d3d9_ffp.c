@@ -492,14 +492,20 @@ int d3d9_ffp_generate(const d3d9_ffp_desc_t *desc, char **out_msl, size_t *out_l
         char const_expr[128];
         unpack_color(st->constant, const_expr, sizeof const_expr);
 
-        /* arg expressions */
+        /* arg expressions.  The descriptor is authoritative: D3DTA_DIFFUSE is
+         * a valid argument with value 0, so an arg must not be re-defaulted
+         * with `x ? x : TEXTURE/CURRENT` -- that silently rewrote an explicit
+         * D3DTA_DIFFUSE to D3DTA_TEXTURE (and made an FFP SELECTARG1(DIFFUSE)
+         * stage sample an unbound texture, rendering black).  The documented
+         * per-stage defaults (COLORARG1/ALPHAARG1 = TEXTURE, the rest CURRENT)
+         * are applied when the device stage state is initialised. */
         char ca0[256], ca1[256], ca2[256], aa0[256], aa1[256], aa2[256];
-        uint32_t carg0 = st->color_arg0 ? st->color_arg0 : D3D9_TA_CURRENT;
-        uint32_t carg1 = st->color_arg1 ? st->color_arg1 : D3D9_TA_TEXTURE;
-        uint32_t carg2 = st->color_arg2 ? st->color_arg2 : D3D9_TA_CURRENT;
-        uint32_t aarg0 = st->alpha_arg0 ? st->alpha_arg0 : D3D9_TA_CURRENT;
-        uint32_t aarg1 = st->alpha_arg1 ? st->alpha_arg1 : D3D9_TA_TEXTURE;
-        uint32_t aarg2 = st->alpha_arg2 ? st->alpha_arg2 : D3D9_TA_CURRENT;
+        uint32_t carg0 = st->color_arg0;
+        uint32_t carg1 = st->color_arg1;
+        uint32_t carg2 = st->color_arg2;
+        uint32_t aarg0 = st->alpha_arg0;
+        uint32_t aarg1 = st->alpha_arg1;
+        uint32_t aarg2 = st->alpha_arg2;
 
         arg_expr(carg0, st->constant, 1, fdiff, fspec, tex_var, tfactor_expr, const_expr, ca0, sizeof ca0);
         arg_expr(carg1, st->constant, 1, fdiff, fspec, tex_var, tfactor_expr, const_expr, ca1, sizeof ca1);

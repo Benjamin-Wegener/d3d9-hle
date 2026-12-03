@@ -1,5 +1,5 @@
 /*
- * test_d3d9_zustand_cache.c - redundant-state pixel test on the real Metal GPU.
+ * test_d3d9_state_cache.c - redundant-state pixel test on the real Metal GPU.
  *
  * Two coloured triangles are drawn in one scene. Between them, thousands of
  * SetRenderState / SetSamplerState / SetTextureStageState / SetTexture calls
@@ -51,7 +51,7 @@ static Vertex ndc_vertex(float px, float py, float r, float g, float b) {
 
 /* Every value below is set once before the first draw, then repeated. */
 static void set_baseline_states(uint32_t dev) {
-    call("IDirect3DDevice9::SetRenderState", 3, (uint32_t[]){ dev, 22, 0 }); /* CULLMODE=NONE */
+    call("IDirect3DDevice9::SetRenderState", 3, (uint32_t[]){ dev, 22, 1 }); /* CULLMODE=NONE */
     call("IDirect3DDevice9::SetRenderState", 3, (uint32_t[]){ dev, 27, 0 }); /* ALPHABLENDENABLE=off */
     call("IDirect3DDevice9::SetRenderState", 3, (uint32_t[]){ dev,  7, 0 }); /* ZENABLE=off */
     for (uint32_t stage = 0; stage < 2; stage++) {
@@ -69,7 +69,7 @@ static void set_baseline_states(uint32_t dev) {
 
 static void redundant_state_storm(uint32_t dev, int rounds) {
     for (int i = 0; i < rounds; i++) {
-        call("IDirect3DDevice9::SetRenderState", 3, (uint32_t[]){ dev, 22, 0 });
+        call("IDirect3DDevice9::SetRenderState", 3, (uint32_t[]){ dev, 22, 1 });
         call("IDirect3DDevice9::SetRenderState", 3, (uint32_t[]){ dev, 27, 0 });
         call("IDirect3DDevice9::SetRenderState", 3, (uint32_t[]){ dev,  7, 0 });
         call("IDirect3DDevice9::SetSamplerState", 4, (uint32_t[]){ dev, 0, 1, 3 });
@@ -160,6 +160,6 @@ int main(void) {
     call("IDirect3DDevice9::Release", 1, (uint32_t[]){ dev });
     call("IDirect3D9::Release", 1, (uint32_t[]){ d3d9 });
     hle_d3d9_metal_shutdown_device();
-    printf(fails ? "test_d3d9_zustand_cache: FAILED\n" : "test_d3d9_zustand_cache: OK\n");
+    printf(fails ? "test_d3d9_state_cache: FAILED\n" : "test_d3d9_state_cache: OK\n");
     return fails != 0;
 }

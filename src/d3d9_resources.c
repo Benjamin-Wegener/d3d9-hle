@@ -60,6 +60,7 @@ __attribute__((weak)) void *hle_d3d9_metal_rename_buffer(void *buf, int fresh_sn
 }
 
 /* ---- IDirect3DSurface9 ---- */
+static int d3d9_is_bc_format(uint32_t fmt);
 void surf9_Release(void) {
     uint32_t self = A32(0);
     uint32_t n = --MEM32(self + 4);
@@ -94,13 +95,34 @@ void surf9_LockRect(void) {
     uint32_t self = A32(0);
     uint32_t pLocked = A32(1);
     uint32_t pRect = A32(2);
-    (void)pRect;
     if (!pLocked) FAIL_RET(D3DERR_INVALIDCALL, 4);
     d3d9_surface_ctx_t *ctx = (d3d9_surface_ctx_t *)OBJ_CTX(self);
+    if (!ctx || !ctx->pixels) FAIL_RET(D3DERR_INVALIDCALL, 4);
+    /* Public D3D9: standalone render-target surfaces are only lockable
+     * when created with Lockable=TRUE. Texture sub-surfaces stay lockable
+     * (managed/texture path), plain surfaces ignore the flag. */
+    if ((ctx->desc.Usage & D3DUSAGE_RENDERTARGET) && !ctx->parent_tex && !ctx->lockable)
+        FAIL_RET(D3DERR_INVALIDCALL, 4);
+    uint8_t *bits = ctx->pixels;
+    if (pRect) {
+        int32_t *r = (int32_t *)hle_ptr(pRect);
+        int32_t l = r[0], t = r[1], rr = r[2], b = r[3];
+        /* Public D3D9: Right/Bottom are exclusive; empty or out-of-range
+         * rects are INVALIDCALL, never a pointer past the allocation. */
+        if (rr <= l || b <= t || l < 0 || t < 0 ||
+            rr > (int32_t)ctx->desc.Width || b > (int32_t)ctx->desc.Height)
+            FAIL_RET(D3DERR_INVALIDCALL, 4);
+        if (d3d9_is_bc_format(ctx->desc.Format)) {
+            uint32_t block = ctx->desc.Format == D3DFMT_DXT1 ? 8u : 16u;
+            bits += (t / 4) * ctx->pitch + (l / 4) * block;
+        } else {
+            bits += t * ctx->pitch + l * format_bpp(ctx->desc.Format);
+        }
+    }
     ctx->locked = 1;
     D3DLOCKED_RECT *lr = (D3DLOCKED_RECT *)hle_ptr(pLocked);
     lr->Pitch = (int32_t)ctx->pitch;
-    lr->pBits = ctx->pixels_va;
+    lr->pBits = hle_va(bits);
     RET(D3D_OK, 4);
 }
 
@@ -114,37 +136,42 @@ void surf9_UnlockRect(void) {
 void surf9_GetDC(void) { FAIL_RET(D3DERR_INVALIDCALL, 2); }
 void surf9_ReleaseDC(void) { RET(D3D_OK, 2); }
 void surf9_GetContainer(void) {
+    uint32_t self = A32(0);
     uint32_t ppContainer = A32(2);
-    if (ppContainer) MEM32(ppContainer) = 0;
-    RET(D3D_OK, 3);
+    if (!ppContainer) FAIL_RET(D3DERR_INVALIDCALL, 3);
+    d3d9_surface_ctx_t *ctx = (d3d9_surface_ctx_t *)OBJ_CTX(self);
+    if (ctx && ctx->parent_tex) {
+        /* parent_tex points at a texture/cube context whose first field is
+         * the guest object id (self). AddRef the parent for the caller. */
+        uint32_t parent_self = *(uint32_t *)ctx->parent_tex;
+        if (parent_self) {
+            MEM32(ppContainer) = parent_self;
+            MEM32(parent_self + 4)++;
+            RET(D3D_OK, 3);
+        }
+    }
+    MEM32(ppContainer) = 0;
+    FAIL_RET(D3DERR_INVALIDCALL, 3);
 }
 
 uint32_t format_bpp(uint32_t fmt) {
+    /* Single source of truth for uncompressed sizes: d3d9_format.c (public
+     * D3D9 layouts). Block-compressed formats keep their block byte counts
+     * for the legacy callers that still use format_bpp on blocks; new code
+     * should use d3d9_format_pitch/level_size for DXT. */
+    uint32_t bpp = d3d9_format_bytes_per_pixel(fmt);
+    if (bpp) return bpp;
     switch (fmt) {
-    case D3DFMT_A8R8G8B8:
-    case D3DFMT_X8R8G8B8:
     case D3DFMT_D24S8:
     case D3DFMT_D24X8:
     case D3DFMT_D32:
-    case D3DFMT_R32F:
+    case D3DFMT_D32F_LOCKABLE:
     case D3DFMT_INDEX32:
         return 4;
-    case D3DFMT_R5G6B5:
-    case D3DFMT_X1R5G5B5:
-    case D3DFMT_A1R5G5B5:
-    case D3DFMT_A4R4G4B4:
     case D3DFMT_D16:
+    case D3DFMT_D16_LOCKABLE:
     case D3DFMT_INDEX16:
-    case D3DFMT_G16R16:
-    case D3DFMT_R16F:
         return 2;
-    case D3DFMT_A8:
-    case D3DFMT_L8:
-        return 1;
-    case D3DFMT_A16B16G16R16:
-    case D3DFMT_A16B16G16R16F:
-    case D3DFMT_A32B32G32R32F:
-        return 16;
     case D3DFMT_DXT1:
         return 8;   /* 8 bytes per 4x4 block */
     case D3DFMT_DXT2:
@@ -240,9 +267,15 @@ void dev9_CreateRenderTarget(void) {
     /* (this, Width, Height, Format, MultiSample, Quality, Lockable, ppSurface, pShared) */
     uint32_t self = A32(0);
     uint32_t w = A32(1), h = A32(2), fmt = A32(3);
-    uint32_t ms = A32(4), quality = A32(5), pool = D3DPOOL_DEFAULT;
+    uint32_t ms = A32(4), quality = A32(5), lockable = A32(6), pool = D3DPOOL_DEFAULT;
     uint32_t ppSurf = A32(7);
     if (!ppSurf) FAIL_RET(D3DERR_INVALIDCALL, 9);
+    if (d3d9_caps_check_format(D3DFMT_X8R8G8B8, D3DUSAGE_RENDERTARGET,
+                               D3DRTYPE_SURFACE, fmt) != D3D_OK) {
+        fprintf(stderr, "[d3d9] CreateRenderTarget: format %u not renderable\n", fmt);
+        MEM32(ppSurf) = 0;
+        FAIL_RET(D3DERR_NOTAVAILABLE, 9);
+    }
     if (quality != 0u || (ms != 0u && ms != 2u && ms != 4u)) {
         fprintf(stderr, "[d3d9] CreateRenderTarget: unsupported multisample %u/%u\n", ms, quality);
         MEM32(ppSurf) = 0;
@@ -250,6 +283,10 @@ void dev9_CreateRenderTarget(void) {
     }
     d3d9_device_ctx_t *ctx = (d3d9_device_ctx_t *)OBJ_CTX(self);
     uint32_t s = create_surface_internal(ctx, w, h, fmt, D3DUSAGE_RENDERTARGET, pool);
+    if (s) {
+        d3d9_surface_ctx_t *sc = (d3d9_surface_ctx_t *)OBJ_CTX(s);
+        if (sc) sc->lockable = lockable ? 1 : 0;
+    }
     if (s && ms) {
         d3d9_surface_ctx_t *sc = (d3d9_surface_ctx_t *)OBJ_CTX(s);
         void *msrt = hle_d3d9_metal_create_msaa_render_target(w, h, ms);
@@ -318,6 +355,11 @@ void dev9_CreateOffscreenPlainSurface(void) {
     uint32_t w = A32(1), h = A32(2), fmt = A32(3), pool = A32(4);
     uint32_t ppSurf = A32(5);
     if (!ppSurf) FAIL_RET(D3DERR_INVALIDCALL, 7);
+    if (!d3d9_format_is_supported(fmt)) {
+        fprintf(stderr, "[d3d9] CreateOffscreenPlainSurface: unsupported format %u\n", fmt);
+        MEM32(ppSurf) = 0;
+        FAIL_RET(D3DERR_NOTAVAILABLE, 7);
+    }
     d3d9_device_ctx_t *ctx = (d3d9_device_ctx_t *)OBJ_CTX(self);
     uint32_t s = create_surface_internal(ctx, w, h, fmt, 0, pool);
     MEM32(ppSurf) = s;
@@ -631,6 +673,7 @@ static int d3d9_is_bc_format(uint32_t fmt) {
     return fmt == D3DFMT_DXT1 || fmt == D3DFMT_DXT2 || fmt == D3DFMT_DXT3 ||
            fmt == D3DFMT_DXT4 || fmt == D3DFMT_DXT5;
 }
+/* forward declaration above; definition follows the use in surf9_LockRect */
 
 /* Surface and volume locks advance in whole 4x4 blocks for DXT formats, not
  * in pixels. The block sizes are the public D3DFMT definitions (8 bytes for
@@ -678,15 +721,38 @@ void tex9_UnlockRect(void) {
 }
 
 void tex9_AddDirtyRect(void) {
-    /* Public D3D9 docs: AddDirtyRect only records a region for a later
-     * UpdateTexture; it has no immediate effect on the image. UpdateTexture
-     * is still an honest error here, so OK does not claim a copy happened. */
+    /* Public D3D9 docs: AddDirtyRect records a region for a later
+     * UpdateTexture; it has no immediate effect on the image. */
+    uint32_t self = A32(0);
+    uint32_t pRect = A32(1);
+    d3d9_texture_ctx_t *ctx = (d3d9_texture_ctx_t *)OBJ_CTX(self);
+    if (!ctx) FAIL_RET(D3DERR_INVALIDCALL, 2);
+    /* NULL rect means the whole level 0 is dirty. */
+    if (!pRect) {
+        ctx->has_dirty[0] = 0; /* full copy */
+        RET(D3D_OK, 2);
+    }
+    int32_t *r = (int32_t *)hle_ptr(pRect);
+    int32_t l = r[0], t = r[1], rr = r[2], b = r[3];
+    if (rr <= l || b <= t || l < 0 || t < 0 ||
+        rr > (int32_t)ctx->width || b > (int32_t)ctx->height)
+        FAIL_RET(D3DERR_INVALIDCALL, 2);
+    if (ctx->has_dirty[0]) {
+        if (l < ctx->dirty_rect[0][0]) ctx->dirty_rect[0][0] = l;
+        if (t < ctx->dirty_rect[0][1]) ctx->dirty_rect[0][1] = t;
+        if (rr > ctx->dirty_rect[0][2]) ctx->dirty_rect[0][2] = rr;
+        if (b > ctx->dirty_rect[0][3]) ctx->dirty_rect[0][3] = b;
+    } else {
+        ctx->dirty_rect[0][0] = l; ctx->dirty_rect[0][1] = t;
+        ctx->dirty_rect[0][2] = rr; ctx->dirty_rect[0][3] = b;
+        ctx->has_dirty[0] = 1;
+    }
     RET(D3D_OK, 2);
 }
 
 /* Render-target textures: each level's surface draws into that level of the
  * texture itself (a Metal view on the same storage), not into a separate
- * BGRA8 target. Otherwise what the program renders into the texture never
+ * BGRA8 target. Otherwise what the game renders into the texture never
  * reaches what SetTexture samples, and post-processing samples black. */
 static void link_rt_levels(uint32_t *surfaces, uint32_t levels, void *gpu_tex, uint32_t face) {
     if (!gpu_tex) return;
@@ -707,6 +773,11 @@ void dev9_CreateTexture(void) {
     uint32_t w = A32(1), h = A32(2), levels = A32(3), usage = A32(4), fmt = A32(5), pool = A32(6);
     uint32_t ppTex = A32(7);
     if (!ppTex) FAIL_RET(D3DERR_INVALIDCALL, 9);
+    if (!d3d9_format_is_supported(fmt)) {
+        fprintf(stderr, "[d3d9] CreateTexture: unsupported format %u\n", fmt);
+        MEM32(ppTex) = 0;
+        FAIL_RET(D3DERR_NOTAVAILABLE, 9);
+    }
 
     init_d3d9_vtables();
     uint32_t maxLevels = 1, tw = w ? w : 1, th = h ? h : 1;
@@ -860,6 +931,30 @@ void cubetex9_UnlockRect(void) {
 void cubetex9_AddDirtyRect(void) {
     /* Same documented reason as IDirect3DTexture9::AddDirtyRect: a hint for
      * the later UpdateTexture, no immediate image change. */
+    uint32_t self = A32(0);
+    uint32_t face = A32(1);
+    uint32_t pRect = A32(2);
+    d3d9_cubetexture_ctx_t *ctx = (d3d9_cubetexture_ctx_t *)OBJ_CTX(self);
+    if (!ctx || face >= 6) FAIL_RET(D3DERR_INVALIDCALL, 3);
+    if (!pRect) {
+        ctx->has_dirty[face][0] = 0;
+        RET(D3D_OK, 3);
+    }
+    int32_t *r = (int32_t *)hle_ptr(pRect);
+    int32_t l = r[0], t = r[1], rr = r[2], b = r[3];
+    if (rr <= l || b <= t || l < 0 || t < 0 ||
+        rr > (int32_t)ctx->edge_length || b > (int32_t)ctx->edge_length)
+        FAIL_RET(D3DERR_INVALIDCALL, 3);
+    if (ctx->has_dirty[face][0]) {
+        if (l < ctx->dirty_rect[face][0][0]) ctx->dirty_rect[face][0][0] = l;
+        if (t < ctx->dirty_rect[face][0][1]) ctx->dirty_rect[face][0][1] = t;
+        if (rr > ctx->dirty_rect[face][0][2]) ctx->dirty_rect[face][0][2] = rr;
+        if (b > ctx->dirty_rect[face][0][3]) ctx->dirty_rect[face][0][3] = b;
+    } else {
+        ctx->dirty_rect[face][0][0] = l; ctx->dirty_rect[face][0][1] = t;
+        ctx->dirty_rect[face][0][2] = rr; ctx->dirty_rect[face][0][3] = b;
+        ctx->has_dirty[face][0] = 1;
+    }
     RET(D3D_OK, 3);
 }
 
@@ -869,6 +964,11 @@ void dev9_CreateCubeTexture(void) {
     uint32_t edge = A32(1), levels = A32(2), usage = A32(3), fmt = A32(4), pool = A32(5);
     uint32_t ppCube = A32(6);
     if (!ppCube) FAIL_RET(D3DERR_INVALIDCALL, 8);
+    if (!d3d9_format_is_supported(fmt)) {
+        fprintf(stderr, "[d3d9] CreateCubeTexture: unsupported format %u\n", fmt);
+        MEM32(ppCube) = 0;
+        FAIL_RET(D3DERR_NOTAVAILABLE, 8);
+    }
 
     init_d3d9_vtables();
     uint32_t maxLevels = 1, te = edge ? edge : 1;
@@ -1157,6 +1257,27 @@ void volumetex9_UnlockBox(void) {
 }
 
 void volumetex9_AddDirtyBox(void) {
+    uint32_t self = A32(0);
+    uint32_t pBox = A32(1);
+    d3d9_volumetexture_ctx_t *ctx = (d3d9_volumetexture_ctx_t *)OBJ_CTX(self);
+    if (!ctx) FAIL_RET(D3DERR_INVALIDCALL, 2);
+    if (!pBox) {
+        ctx->has_dirty_box[0] = 0;
+        RET(D3D_OK, 2);
+    }
+    int32_t *bb = (int32_t *)hle_ptr(pBox);
+    if (bb[3] <= bb[0] || bb[4] <= bb[1] || bb[5] <= bb[2] ||
+        bb[0] < 0 || bb[1] < 0 || bb[2] < 0 ||
+        bb[3] > (int32_t)ctx->width || bb[4] > (int32_t)ctx->height ||
+        bb[5] > (int32_t)ctx->depth)
+        FAIL_RET(D3DERR_INVALIDCALL, 2);
+    if (ctx->has_dirty_box[0]) {
+        for (int i = 0; i < 3; i++) if (bb[i] < ctx->dirty_box[0][i]) ctx->dirty_box[0][i] = bb[i];
+        for (int i = 0; i < 3; i++) if (bb[i+3] > ctx->dirty_box[0][i+3]) ctx->dirty_box[0][i+3] = bb[i+3];
+    } else {
+        for (int i = 0; i < 6; i++) ctx->dirty_box[0][i] = bb[i];
+        ctx->has_dirty_box[0] = 1;
+    }
     RET(D3D_OK, 2);
 }
 
@@ -1169,6 +1290,18 @@ void dev9_CreateVolumeTexture(void) {
     if (!ppVolTex) {
         fprintf(stderr, "[d3d9] IDirect3DDevice9::CreateVolumeTexture: ppVolumeTexture is NULL\n");
         FAIL_RET(D3DERR_INVALIDCALL, 10);
+    }
+    if (!d3d9_format_is_supported(fmt)) {
+        fprintf(stderr, "[d3d9] CreateVolumeTexture: unsupported format %u\n", fmt);
+        MEM32(ppVolTex) = 0;
+        FAIL_RET(D3DERR_NOTAVAILABLE, 10);
+    }
+    /* Public D3D9 + Metal: 3D textures cannot be block-compressed (BC is 2D
+     * only). Reject honestly instead of uploading as BGRA8. */
+    if (d3d9_is_bc_format(fmt)) {
+        fprintf(stderr, "[d3d9] CreateVolumeTexture: BC format %u not supported for volumes\n", fmt);
+        MEM32(ppVolTex) = 0;
+        FAIL_RET(D3DERR_NOTAVAILABLE, 10);
     }
 
     init_d3d9_vtables();
@@ -1309,6 +1442,26 @@ static char *msl_shrink(char *msl) {
     return s ? s : msl;
 }
 
+/* Optional second shader path (d3d9_shader_vkd3d.c), only in hosts that link it:
+ * HLE_SHADER_BACKEND=vkd3d. A shader it cannot translate falls back to the
+ * built-in translator and is reported. */
+__attribute__((weak)) int d3d9_translate_shader_vkd3d(const uint32_t *tokens, uint32_t count, int ps,
+        char *msl, size_t msl_max, char *err, size_t err_max) {
+    (void)tokens; (void)count; (void)ps; (void)msl; (void)msl_max;
+    snprintf(err, err_max, "not built into this program");
+    return -1;
+}
+static int translate_shader(const uint32_t *tokens, uint32_t count, int ps, char *msl, size_t msl_max,
+                            char *err, size_t err_max) {
+    const char *backend = getenv("HLE_SHADER_BACKEND");
+    if (backend && !strcmp(backend, "vkd3d")) {
+        if (d3d9_translate_shader_vkd3d(tokens, count, ps, msl, msl_max, err, err_max) == 0) return 0;
+        fprintf(stderr, "[d3d9] vkd3d path failed (%s shader), using built-in translator: %s\n",
+                ps ? "pixel" : "vertex", err);
+    }
+    return d3d9_translate_shader_to_msl(tokens, count, ps, msl, msl_max, err, err_max);
+}
+
 void dev9_CreateVertexShader(void) {
     /* (this, pFunction, ppShader) */
     uint32_t self = A32(0);
@@ -1332,7 +1485,7 @@ void dev9_CreateVertexShader(void) {
     /* Translate to MSL */
     ctx->msl = (char *)malloc(MSL_MAX);
     char err[256];
-    if (d3d9_translate_shader_to_msl(tokens, count, 0, ctx->msl, MSL_MAX, err, sizeof(err)) != 0) {
+    if (translate_shader(tokens, count, 0, ctx->msl, MSL_MAX, err, sizeof(err)) != 0) {
         /* A failed translation must not yield a shader object with empty MSL:
          * that is a false OK and crashes later. Free the partial context and
          * report D3DERR_INVALIDCALL (public D3D9: CreateVertexShader fails). */
@@ -1374,7 +1527,7 @@ void dev9_CreatePixelShader(void) {
     /* Translate to MSL */
     ctx->msl = (char *)malloc(MSL_MAX);
     char err[256];
-    if (d3d9_translate_shader_to_msl(tokens, count, 1, ctx->msl, MSL_MAX, err, sizeof(err)) != 0) {
+    if (translate_shader(tokens, count, 1, ctx->msl, MSL_MAX, err, sizeof(err)) != 0) {
         /* No shader object with empty MSL (false OK / later crash): free the
          * partial context and report D3DERR_INVALIDCALL. */
         fprintf(stderr, "[d3d9] CreatePixelShader: translation failed: %s\n", err);

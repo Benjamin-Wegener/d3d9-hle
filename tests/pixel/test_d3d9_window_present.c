@@ -70,7 +70,7 @@ static int same_rgb(uint32_t got, uint32_t want) {
     return (got & 0xFFFFFFu) == (want & 0xFFFFFFu);
 }
 
-/* Present-Rechtecke liegen im Gast (A() verlangt eine Gastadresse). */
+/* The Present rectangles live in guest memory (A() needs a guest address). */
 static uint32_t present_rects(uint32_t dev, const int32_t *src, const int32_t *dst) {
     uint32_t a = 0, b = 0;
     if (src) { int32_t *g = (int32_t *)hle_alloc(16); memcpy(g, src, 16); a = A(g); }
@@ -102,8 +102,8 @@ int main(void) {
     uint32_t dev = *pDev;
     uint32_t px[W * H];
 
-    /* Ohne gesetztes Fenster/Layer: Drawable-Lesen muss scheitern, RT-Lesen
-     * muss weiterhin funktionieren (altes Offscreen-Verhalten). */
+    /* Without a window/layer: reading the drawable must fail, reading the RT
+     * must still work (the old off-screen behaviour). */
     render(dev, RED, GREEN, BLUE);
     ok("offscreen read still works", hle_d3d9_metal_read_pixels(0, 0, W, H, px, W * 4) == 0);
     ok("offscreen red", same_rgb(px[16 * W + 4], RED));
@@ -113,8 +113,8 @@ int main(void) {
     ok("Present(offscreen)", call("IDirect3DDevice9::Present", 5,
         (uint32_t[]){ dev, 0, 0, 0, 0 }) == D3D_OK);
 
-    /* Auch ein explizit gesetztes SDL-Fenster darf unter dem Dummy-Treiber
-     * (Testmodus) keine Anzeige aktivieren. */
+    /* Even an explicitly set SDL window must not enable a display under
+     * the dummy driver (test mode). */
     ok("SDL init", SDL_Init(SDL_INIT_VIDEO) == 0);
     SDL_Window *win = SDL_CreateWindow("window present test", 0, 0, W, H, SDL_WINDOW_HIDDEN);
     ok("SDL window", win != 0);
@@ -127,7 +127,7 @@ int main(void) {
     void *layer = hle_d3d9_metal_create_layer();
     ok("CAMetalLayer erzeugt", layer != 0);
     hle_d3d9_metal_set_layer(layer);
-    hle_d3d9_metal_set_present_params(0, 0, 0);   // keine RECTs = ganzes Ziel
+    hle_d3d9_metal_set_present_params(0, 0, 0);   // no RECTs = whole target
 
     render(dev, RED, GREEN, BLUE);
     ok("Present(windowed)", call("IDirect3DDevice9::Present", 5,
@@ -141,18 +141,18 @@ int main(void) {
         printf("    full: R=%08X G=%08X B=%08X\n",
                px[16 * W + 4], px[16 * W + 14], px[16 * W + 26]);
 
-    /* Skalierung: ganzes Backbuffer in ein 16x16-Ziel im Drawable. */
+    /* Scaling: the whole back buffer into a 16x16 target in the drawable. */
     int32_t src[4] = { 0, 0, W, H }, dst[4] = { 0, 0, 16, 16 };
     render(dev, RED, GREEN, BLUE);
     ok("Present(scaled)", present_rects(dev, src, dst) == D3D_OK);
     ok("drawable readback scaled", read_drawable(px));
-    /* Ziel (8,8) -> Quelle (16,16) = gruen; Ziel (12,12) -> Quelle (24,24) = blau. */
+    /* Target (8,8) -> source (16,16) = green; target (12,12) -> source (24,24) = blue. */
     ok("scaled green at (8,8)", same_rgb(px[8 * W + 8], GREEN));
     ok("scaled blue at (12,12)", same_rgb(px[12 * W + 12], BLUE));
     if (!same_rgb(px[8 * W + 8], GREEN) || !same_rgb(px[12 * W + 12], BLUE))
         printf("    scaled: (8,8)=%08X (12,12)=%08X\n", px[8 * W + 8], px[12 * W + 12]);
 
-    /* Hochskalieren: nur das gruene Band auf das ganze Drawable. */
+    /* Upscale: only the green band onto the whole drawable. */
     int32_t src2[4] = { 10, 0, 20, H };
     render(dev, RED, GREEN, BLUE);
     ok("Present(green band)", present_rects(dev, src2, 0) == D3D_OK);

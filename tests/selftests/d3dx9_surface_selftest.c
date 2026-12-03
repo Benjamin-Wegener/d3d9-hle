@@ -26,14 +26,14 @@ static uint32_t call(const char *name, int n, const uint32_t *a) {
     return hle_call_guest(hle_resolve(name), n, a);
 }
 
-/* Daten in Gast-Speicher kopieren und die Gast-VA zurückgeben. */
+/* Copy data into guest memory and return the guest VA. */
 static uint32_t guest_va(const void *data, uint32_t n) {
     void *gb = hle_alloc(n ? n : 1);
     memcpy(gb, data, n);
     return hle_va(gb);
 }
 
-/* ---- Gerät, Oberflächen, Texturen ---- */
+/* ---- device, surfaces, textures ---- */
 
 static uint32_t create_device(void) {
     uint32_t a1[1] = { 32u };
@@ -177,14 +177,14 @@ static void test_abi(void) {
 
 static void test_basic(void) {
     uint32_t dev = create_device();
-    ok("Gerät angelegt", dev != 0);
+    ok("device created", dev != 0);
     if (!dev) return;
 
     uint32_t dst = create_surface(dev, 4, 1, D3DFMT_A8R8G8B8);
-    ok("Zieloberfläche angelegt", dst != 0);
+    ok("destination surface created", dst != 0);
     if (!dst) return;
 
-    /* R5G6B5: rot, grün, blau, weiß -> known ARGB8 values. */
+    /* R5G6B5: red, green, blue, white -> known ARGB8 values. */
     uint16_t r5[4] = { 0xF800, 0x07E0, 0x001F, 0xFFFF };
     uint32_t smem = guest_va(r5, sizeof r5);
     uint32_t srect = mkrect(0, 0, 4, 1);
@@ -194,11 +194,11 @@ static void test_basic(void) {
     ok("LoadSurfaceFromMemory R5G6B5->A8R8G8B8 == D3D_OK", rc == D3D_OK);
 
     uint32_t px[4];
-    ok("Zieloberfläche lesbar", lock_read(dst, px, sizeof px));
-    ok("Pixel 0 rot", px[0] == 0xFFFF0000u);
-    ok("Pixel 1 grün", px[1] == 0xFF00FF00u);
+    ok("destination surface readable", lock_read(dst, px, sizeof px));
+    ok("pixel 0 red", px[0] == 0xFFFF0000u);
+    ok("pixel 1 green", px[1] == 0xFF00FF00u);
     ok("Pixel 2 blau", px[2] == 0xFF0000FFu);
-    ok("Pixel 3 weiß", px[3] == 0xFFFFFFFFu);
+    ok("pixel 3 white", px[3] == 0xFFFFFFFFu);
 
     /* ColorKey is arg9: the black L8 pixel is skipped, gray is converted. */
     uint8_t l8[2] = { 0x00, 0x7F };
@@ -206,7 +206,7 @@ static void test_basic(void) {
     rc = (int)load_mem(dst, mkrect(0, 0, 2, 1), smem2, D3DFMT_L8, 2, 0,
                        mkrect(0, 0, 2, 1), 1u /* D3DX_FILTER_NONE */, 0xFF000000u);
     ok("LoadSurfaceFromMemory ColorKey == D3D_OK", rc == D3D_OK);
-    ok("ColorKey-Pixel unberührt", lock_read(dst, px, 8) && px[0] == 0xFFFF0000u);
+    ok("ColorKey pixel untouched", lock_read(dst, px, 8) && px[0] == 0xFFFF0000u);
     ok("ColorKey-Pixel konvertiert", px[1] == 0xFF7F7F7Fu);
 
     /* Zielrechteck (1,0)-(2,0) <- Quellrechteck (0,0)-(1,0). */
@@ -214,10 +214,10 @@ static void test_basic(void) {
     rc = (int)load_mem(dst, mkrect(1, 0, 2, 1), guest_va(&red, 2), D3DFMT_R5G6B5, 2,
                        0, mkrect(0, 0, 1, 1), 0xFFFFFFFFu, 0);
     ok("LoadSurfaceFromMemory Rechteck == D3D_OK", rc == D3D_OK);
-    ok("Rechteck-Zielpixel rot", lock_read(dst, px, 8) && px[1] == 0xFFFF0000u);
-    ok("Rechteck außerhalb unberührt", px[0] == 0xFFFF0000u);
+    ok("rectangle destination pixel red", lock_read(dst, px, 8) && px[1] == 0xFFFF0000u);
+    ok("outside the rectangle untouched", px[0] == 0xFFFF0000u);
 
-    /*BOX-Filter: 2x2 (rot,grün,blau,weiß) -> 1x1 = (127,127,127).*/
+    /*BOX filter: 2x2 (red,green,blue,white) -> 1x1 = (127,127,127).*/
     uint32_t small = create_surface(dev, 1, 1, D3DFMT_A8R8G8B8);
     if (small) {
         uint16_t quad[4] = { 0xF800, 0x07E0, 0x001F, 0xFFFF };
@@ -249,7 +249,7 @@ static void test_formats(void) {
                            mkrect(0, 0, 1, 1), 1u, 0);
         ok("R5G6B5->L8 == D3D_OK", rc == D3D_OK);
         uint8_t lum;
-        ok("L8-Ziel 0xFF", lock_read(l8surf, &lum, 1) && lum == 0xFFu);
+        ok("L8 destination 0xFF", lock_read(l8surf, &lum, 1) && lum == 0xFFu);
     }
 
     uint32_t r5surf = create_surface(dev, 1, 1, D3DFMT_R5G6B5);
@@ -259,7 +259,7 @@ static void test_formats(void) {
                            mkrect(0, 0, 1, 1), 1u, 0);
         ok("A8R8G8B8->R5G6B5 == D3D_OK", rc == D3D_OK);
         uint16_t v;
-        ok("R5G6B5-Ziel 0xF800", lock_read(r5surf, &v, 2) && v == 0xF800u);
+        ok("R5G6B5 destination 0xF800", lock_read(r5surf, &v, 2) && v == 0xF800u);
     }
 }
 
@@ -280,22 +280,22 @@ static void test_block_compressed(void) {
     if (!dev) return;
     uint32_t dx = create_surface(dev, 4, 4, D3DFMT_DXT1);
     uint32_t dst = create_surface(dev, 4, 4, D3DFMT_A8R8G8B8);
-    ok("DXT: Oberflächen angelegt", dx && dst);
+    ok("DXT: surfaces created", dx && dst);
     if (!dx || !dst) return;
 
-    /* Ein DXT1-Block direkt in die komprimierte Oberfläche: c0=rot, c1=grün,
-     * alle Indizes 0 -> rot. In eine DXT-Oberfläche zu schreiben wird von
-     * LoadSurfaceFromMemory bewusst abgelehnt, daher der Rohzugriff. */
+    /* One DXT1 block straight into the compressed surface: c0=red, c1=green,
+     * all indices 0 -> red. Writing into a DXT surface is
+     * LoadSurfaceFromMemory rejects on purpose, hence the raw access. */
     uint8_t block[8] = { 0x00, 0xF8, 0xE0, 0x07, 0, 0, 0, 0 };
     ok("DXT: Rohblock geschrieben", write_surface_raw(dx, block, sizeof block));
     ok("DXT: FromSurface == D3D_OK",
        load_surf(dst, 0, 0, dx, 0, 0, 1u, 0) == D3D_OK);
     uint32_t px[16];
-    ok("DXT: Pixel rot", lock_read(dst, px, sizeof px) && px[0] == 0xFFFF0000u);
-    ok("DXT: alle Pixel rot", px[15] == 0xFFFF0000u);
-    ok("DXT: blockverrücktes Quellrechteck -> INVALIDCALL",
+    ok("DXT: pixel red", lock_read(dst, px, sizeof px) && px[0] == 0xFFFF0000u);
+    ok("DXT: all pixels red", px[15] == 0xFFFF0000u);
+    ok("DXT: source rectangle off the block grid -> INVALIDCALL",
        load_surf(dst, 0, 0, dx, 0, mkrect(1, 0, 4, 4), 1u, 0) == D3DERR_INVALIDCALL);
-    ok("DXT: Schreiben in DXT-Ziel -> NOTAVAILABLE",
+    ok("DXT: writing into a DXT destination -> NOTAVAILABLE",
        load_mem(dx, 0, guest_va(block, 8), D3DFMT_DXT1, 8, 0,
                 mkrect(0, 0, 4, 4), 1u, 0) == D3DERR_NOTAVAILABLE);
 
@@ -312,7 +312,7 @@ static void test_block_compressed(void) {
            hdr[76 + 10] == 'T' && hdr[76 + 11] == '1');
         uint8_t raw[8];
         ok("DXT: DDS-Block lesbar", fread(raw, 1, 8, f) == 8);
-        ok("DXT: DDS-Block unverändert", memcmp(raw, block, 8) == 0);
+        ok("DXT: DDS block unchanged", memcmp(raw, block, 8) == 0);
         fclose(f);
         unlink(name);
     }
@@ -329,18 +329,18 @@ static void test_errors(void) {
     uint32_t smem = guest_va(mem, sizeof mem);
     uint32_t srect = mkrect(0, 0, 2, 2);
 
-    ok("NULL-Oberfläche -> INVALIDCALL",
+    ok("NULL surface -> INVALIDCALL",
        load_mem(0, 0, smem, D3DFMT_R5G6B5, 8, 0, srect, 1u, 0) == D3DERR_INVALIDCALL);
     ok("unbekanntes Quellformat -> INVALIDCALL",
        load_mem(dst, 0, smem, 12345u, 8, 0, srect, 1u, 0) == D3DERR_INVALIDCALL);
-    ok("ungültiger Filter (0x1234) -> INVALIDCALL",
+    ok("invalid filter (0x1234) -> INVALIDCALL",
        load_mem(dst, 0, smem, D3DFMT_R5G6B5, 8, 0, srect, 0x1234u, 0) == D3DERR_INVALIDCALL);
     ok("fehlendes Quellrechteck -> INVALIDCALL",
        load_mem(dst, 0, smem, D3DFMT_R5G6B5, 8, 0, 0, 1u, 0) == D3DERR_INVALIDCALL);
     ok("Quell-Palette (arg6) -> NOTAVAILABLE",
        load_mem(dst, 0, smem, D3DFMT_R5G6B5, 8, hle_va(hle_alloc(4)), srect, 1u, 0)
            == D3DERR_NOTAVAILABLE);
-    ok("Ziel-Palette (arg1) -> NOTAVAILABLE",
+    ok("destination palette (arg1) -> NOTAVAILABLE",
        load_surf(dst, hle_va(hle_alloc(4)), 0, dst, 0, 0, 1u, 0)
            == D3DERR_NOTAVAILABLE);
     ok("Pitch 0 -> INVALIDCALL",
@@ -354,26 +354,26 @@ static void test_errors(void) {
 
 static void test_from_surface(void) {
     uint32_t dev = create_device();
-    ok("FromSurface: Gerät angelegt", dev != 0);
+    ok("FromSurface: device created", dev != 0);
     if (!dev) return;
 
     uint32_t src = create_surface(dev, 2, 1, D3DFMT_R5G6B5);
     uint32_t dst = create_surface(dev, 2, 1, D3DFMT_A8R8G8B8);
-    ok("FromSurface: Oberflächen angelegt", src && dst);
+    ok("FromSurface: surfaces created", src && dst);
     if (!src || !dst) return;
 
-    uint16_t r5[2] = { 0xF800, 0x001F };       /* rot, blau */
-    ok("FromSurface: Quelle gefüllt",
+    uint16_t r5[2] = { 0xF800, 0x001F };       /* red, blue */
+    ok("FromSurface: source filled",
        load_mem(src, 0, guest_va(r5, 4), D3DFMT_R5G6B5, 4, 0, mkrect(0, 0, 2, 1), 1u, 0)
            == D3D_OK);
 
     ok("FromSurface: kompletter Copy == D3D_OK",
        load_surf(dst, 0, 0, src, 0, 0, 1u, 0) == D3D_OK);
     uint32_t px[2];
-    ok("FromSurface: Pixel rot/blau",
+    ok("FromSurface: pixels red/blue",
        lock_read(dst, px, 8) && px[0] == 0xFFFF0000u && px[1] == 0xFF0000FFu);
 
-    /* Box-Skalierung 2x1 -> 1x1: Mittel aus rot und blau = (127,0,127). */
+    /* Box scaling 2x1 -> 1x1: average of red and blue = (127,0,127). */
     uint32_t one = create_surface(dev, 1, 1, D3DFMT_A8R8G8B8);
     if (one) {
         ok("FromSurface: Box-Skalierung == D3D_OK",
@@ -383,28 +383,28 @@ static void test_from_surface(void) {
            lock_read(one, &avg, 4) && avg == 0xFF7F007Fu);
     }
 
-    /* ColorKey arg7: rotes Quellpixel wird ausgespart, weiß bleibt. */
+    /* ColorKey arg7: the red source pixel is skipped, white stays. */
     uint32_t white[2] = { 0xFFFFFFFFu, 0xFFFFFFFFu };
     load_mem(dst, 0, guest_va(white, 8), D3DFMT_A8R8G8B8, 8, 0, mkrect(0, 0, 2, 1), 1u, 0);
     ok("FromSurface: ColorKey == D3D_OK",
        load_surf(dst, 0, 0, src, 0, 0, 1u, 0xFFFF0000u) == D3D_OK);
-    ok("FromSurface: ColorKey-Pixel weiß",
+    ok("FromSurface: ColorKey pixel white",
        lock_read(dst, px, 8) && px[0] == 0xFFFFFFFFu);
     ok("FromSurface: anderes Pixel blau", px[1] == 0xFF0000FFu);
 
     /* Rechteck */
     ok("FromSurface: Rechteck == D3D_OK",
        load_surf(dst, 0, mkrect(0, 0, 1, 1), src, 0, mkrect(0, 0, 1, 1), 1u, 0) == D3D_OK);
-    ok("FromSurface: Rechteck-Pixel rot", lock_read(dst, px, 8) && px[0] == 0xFFFF0000u);
+    ok("FromSurface: rectangle pixel red", lock_read(dst, px, 8) && px[0] == 0xFFFF0000u);
 
     /* Fehlerpfade */
-    ok("FromSurface: NULL-Ziel -> INVALIDCALL",
+    ok("FromSurface: NULL destination -> INVALIDCALL",
        load_surf(0, 0, 0, src, 0, 0, 1u, 0) == D3DERR_INVALIDCALL);
-    ok("FromSurface: NULL-Quelle -> INVALIDCALL",
+    ok("FromSurface: NULL source -> INVALIDCALL",
        load_surf(dst, 0, 0, 0, 0, 0, 1u, 0) == D3DERR_INVALIDCALL);
     ok("FromSurface: Quell-Palette -> NOTAVAILABLE",
        load_surf(dst, 0, 0, src, hle_va(hle_alloc(4)), 0, 1u, 0) == D3DERR_NOTAVAILABLE);
-    ok("FromSurface: ungültiger Filter -> INVALIDCALL",
+    ok("FromSurface: invalid filter -> INVALIDCALL",
        load_surf(dst, 0, 0, src, 0, 0, 0x1234u, 0) == D3DERR_INVALIDCALL);
 }
 
@@ -412,11 +412,11 @@ static void test_from_surface(void) {
 
 static void test_filter_texture(void) {
     uint32_t dev = create_device();
-    ok("FilterTexture: Gerät angelegt", dev != 0);
+    ok("FilterTexture: device created", dev != 0);
     if (!dev) return;
 
     uint32_t tex = create_texture(dev, 4, 4, 3, D3DFMT_A8R8G8B8);
-    ok("FilterTexture: Textur angelegt", tex != 0);
+    ok("FilterTexture: texture created", tex != 0);
     if (!tex) return;
 
     D3DLOCKED_RECT l0;
@@ -452,7 +452,7 @@ static void test_filter_texture(void) {
         tex_level_unlock(tex, 2);
     }
 
-    /* srclevel=1 filtert nur Level 2. Level 1 bewusst auf Schachbrett setzen. */
+    /* srclevel=1 filters only level 2. Set level 1 to a checkerboard on purpose. */
     if (tex_level_lock(tex, 1, &l1) && l1.pBits) {
         uint32_t *px = (uint32_t *)hle_ptr(l1.pBits);
         px[0] = 0xFFFFFFFFu; px[1] = 0u; px[2] = 0u; px[3] = 0xFFFFFFFFu;
@@ -475,13 +475,13 @@ static void test_filter_texture(void) {
        filter_tex(0, 0, 0u, 5u) == D3DERR_INVALIDCALL);
     ok("FilterTexture: Palette -> NOTAVAILABLE",
        filter_tex(tex, hle_va(hle_alloc(4)), 0u, 5u) == D3DERR_NOTAVAILABLE);
-    ok("FilterTexture: ungültiger Filter -> INVALIDCALL",
+    ok("FilterTexture: invalid filter -> INVALIDCALL",
        filter_tex(tex, 0, 0u, 0x1234u) == D3DERR_INVALIDCALL);
-    ok("FilterTexture: SrcLevel zu groß -> INVALIDCALL",
+    ok("FilterTexture: SrcLevel too large -> INVALIDCALL",
        filter_tex(tex, 0, 3u, 5u) == D3DERR_INVALIDCALL);
     uint32_t surf = create_surface(dev, 4, 4, D3DFMT_A8R8G8B8);
     if (surf)
-        ok("FilterTexture: Oberfläche ist keine Textur -> INVALIDCALL",
+        ok("FilterTexture: surface is not a texture -> INVALIDCALL",
            filter_tex(surf, 0, 0u, 5u) == D3DERR_INVALIDCALL);
 }
 
@@ -489,14 +489,14 @@ static void test_filter_texture(void) {
 
 static void test_save_file(void) {
     uint32_t dev = create_device();
-    ok("SaveToFile: Gerät angelegt", dev != 0);
+    ok("SaveToFile: device created", dev != 0);
     if (!dev) return;
 
     uint32_t surf = create_surface(dev, 2, 2, D3DFMT_A8R8G8B8);
-    ok("SaveToFile: Oberfläche angelegt", surf != 0);
+    ok("SaveToFile: surface created", surf != 0);
     if (!surf) return;
     uint32_t cols[4] = { 0xFFFF0000u, 0xFF00FF00u, 0xFF0000FFu, 0xFFFFFFFFu };
-    ok("SaveToFile: Oberfläche gefüllt",
+    ok("SaveToFile: surface filled",
        load_mem(surf, 0, guest_va(cols, 16), D3DFMT_A8R8G8B8, 8, 0,
                 mkrect(0, 0, 2, 2), 1u, 0) == D3D_OK);
 
@@ -520,8 +520,8 @@ static void test_save_file(void) {
         ok("SaveToFile: 2x2 @ 24 bit", w == 2 && h == 2 && bc == 24);
         uint8_t row0[8];
         ok("SaveToFile: BMP-Pixel lesbar", fread(row0, 1, 8, f) == 8);
-        /* Zeile 0 liegt unten: blau, weiß (BGR). */
-        ok("SaveToFile: Zeile unten blau/weiss (BGR)",
+        /* Row 0 is at the bottom: blue, white (BGR). */
+        ok("SaveToFile: bottom row blue/white (BGR)",
            row0[0] == 0xFF && row0[1] == 0x00 && row0[2] == 0x00 &&
            row0[3] == 0xFF && row0[4] == 0xFF && row0[5] == 0xFF);
         fclose(f);
@@ -541,19 +541,19 @@ static void test_save_file(void) {
         uint32_t pf_size, pf_flags, pf_fourcc, pf_count;
         memcpy(&pf_size, hdr + 76, 4); memcpy(&pf_flags, hdr + 80, 4);
         memcpy(&pf_fourcc, hdr + 84, 4); memcpy(&pf_count, hdr + 88, 4); /* RGBBitCount */
-        ok("SaveToFile: A8R8G8B8-Pixelformat (DDPF_RGB, keine FOURCC)",
+        ok("SaveToFile: A8R8G8B8-Pixelformat (DDPF_RGB, no FOURCC)",
            pf_size == 32 && (pf_flags & 0x40u) && !(pf_flags & 0x4u) &&
            pf_fourcc == 0 && pf_count == 32);
         uint32_t px[4];
         ok("SaveToFile: rohe Pixel lesbar", fread(px, 1, 16, f) == 16);
-        ok("SaveToFile: Pixel rot/gruen/blau/weiss",
+        ok("SaveToFile: pixels red/green/blue/white",
            px[0] == 0xFFFF0000u && px[1] == 0xFF00FF00u &&
            px[2] == 0xFF0000FFu && px[3] == 0xFFFFFFFFu);
         fclose(f);
         unlink(dds);
     }
 
-    /* srcrect (arg4) schneidet zu: 1x1 grün. */
+    /* srcrect (arg4) crops: 1x1 green. */
     ok("SaveToFile: srcrect == D3D_OK",
        save_file(bmp, 0u, surf, 0, mkrect(1, 0, 2, 1)) == D3D_OK);
     f = fopen(bmp, "rb");
@@ -564,7 +564,7 @@ static void test_save_file(void) {
         memcpy(&w, hdr + 18, 4); memcpy(&h, hdr + 22, 4);
         ok("SaveToFile: srcrect 1x1", w == 1 && h == 1);
         ok("SaveToFile: srcrect Pixel lesbar", fread(pix, 1, 4, f) == 4);
-        ok("SaveToFile: srcrect grün (BGR)",
+        ok("SaveToFile: srcrect green (BGR)",
            pix[0] == 0x00 && pix[1] == 0xFF && pix[2] == 0x00);
         fclose(f);
         unlink(bmp);
@@ -572,7 +572,7 @@ static void test_save_file(void) {
 
     ok("SaveToFile: Palette -> NOTAVAILABLE",
        save_file(bmp, 0u, surf, hle_va(hle_alloc(4)), 0) == D3DERR_NOTAVAILABLE);
-    ok("SaveToFile: NULL-Oberfläche -> INVALIDCALL",
+    ok("SaveToFile: NULL surface -> INVALIDCALL",
        save_file(bmp, 0u, 0, 0, 0) == D3DERR_INVALIDCALL);
     ok("SaveToFile: invertiertes srcrect -> INVALIDCALL",
        save_file(bmp, 0u, surf, 0, mkrect(2, 2, 0, 0)) == D3DERR_INVALIDCALL);

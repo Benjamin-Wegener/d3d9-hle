@@ -48,7 +48,45 @@ static inline uint64_t __rdtsc(void) {
  * ============================================================ */
 
 /* Volatile (caller-saved) registers */
-extern RECOMP_HOSTDATA uint32_t g_eax, g_ecx, g_edx, g_esp;
+typedef union {
+    double   f64[2];
+    float    f32[4];
+    uint64_t u64[2];
+    int64_t  i64[2];
+    uint32_t u32[4];
+    int32_t  i32[4];
+    uint16_t u16[8];
+    int16_t  i16[8];
+    uint8_t  u8[16];
+} xmm_t;
+
+/* One register file per host thread. The register names themselves are
+ * __thread objects, NOT macros expanding to member expressions: the lifted
+ * aliases (`#define eax g_eax` below) must remain plain identifiers, because
+ * host-side C and the selftests declare locals named `eax`, `esp`, ... .
+ * guest_cpu_t is the per-thread context view over exactly these objects: it
+ * holds references, so the struct and the legacy names are the same state and
+ * nothing is copied on a lock switch. g_guest_cpu is the thread-local pointer
+ * to that context. */
+typedef struct {
+    uint32_t *r_eax, *r_ecx, *r_edx, *r_esp, *r_ebx, *r_esi, *r_edi, *r_ebp;
+    double   *r_st;
+    int      *r_fp_top;
+    uint16_t *r_fpu_cw;
+    uint64_t *r_mm;
+    xmm_t    *r_xmm;
+    uint32_t *r_mxcsr, *r_fs_base, *r_gs_base;
+} guest_cpu_t;
+
+extern __thread guest_cpu_t *g_guest_cpu;
+
+extern __thread uint32_t g_eax, g_ecx, g_edx, g_esp, g_ebx, g_esi, g_edi, g_ebp;
+extern __thread double   g_st[8];
+extern __thread int      g_fp_top;
+extern __thread uint16_t g_fpu_cw;
+extern __thread uint64_t g_mm[8];
+extern __thread xmm_t    g_xmm[8];
+extern __thread uint32_t g_mxcsr, g_fs_base, g_gs_base;
 
 /* Callee-saved registers (also global for implicit parameter passing).
  * ebp is global too, not a per-function local: MSVC's __EH_prolog sets its
@@ -56,15 +94,13 @@ extern RECOMP_HOSTDATA uint32_t g_eax, g_ecx, g_edx, g_esp;
  * would discard it and every C++ EH function would then address off zero.
  * Real x86 has one ebp; FPO functions that never touch it simply pass the
  * caller's through, which is exactly the behaviour we want. */
-extern RECOMP_HOSTDATA uint32_t g_ebx, g_esi, g_edi, g_ebp;
+/* callee-saved GPRs live in g_guest_cpu. */
 
 /* The x87 FPU stack is GLOBAL (8 shared registers), not per-function: helpers
  * like __ftol receive their argument on the FPU stack from the caller, and the
  * control word persists across calls. A per-function local stack would make every
  * cross-call FPU value read as 0. */
-extern RECOMP_HOSTDATA double   g_st[8];
-extern RECOMP_HOSTDATA int      g_fp_top;
-extern RECOMP_HOSTDATA uint16_t g_fpu_cw;
+/* FPU stack (st0..st7) and control word live in g_guest_cpu. */
 
 /* The arithmetic flags a function RETURNS with. The lazy flag state is local
  * to each lifted function, but assembly and the CRT return results in flags:
@@ -236,8 +272,6 @@ extern RECOMP_HOSTDATA ptrdiff_t g_mem_base;
 /* Thread-relative segment bases. In Win32, fs: points at the TIB/TEB; gs is
  * unused on x86. The lifter emits fs:/gs: accesses as FS_BASE/GS_BASE + addr,
  * so the runtime points g_fs_base at a simulated TIB (VA). cs/ds/es/ss are flat. */
-extern RECOMP_HOSTDATA uint32_t g_fs_base;
-extern RECOMP_HOSTDATA uint32_t g_gs_base;
 #define FS_BASE  g_fs_base
 #define GS_BASE  g_gs_base
 
@@ -317,20 +351,20 @@ static inline void MEMSET16(void* dst, uint16_t val, uint32_t count) {
 #ifdef RECOMP_DOS32_VGA
 /* runtime/dos32's Mode X: a VGA-to-VGA copy in write mode 1 goes through the
  * latches, all four planes at once. 1 = handled. Projects opt in. */
-int recomp_vga_movs(uint32_t edi, uint32_t esi, uint32_t n, uint32_t esz, int df);
+int recomp_vga_movs(uint32_t dst_va, uint32_t src_va, uint32_t n, uint32_t esz, int df);
 #endif
-static inline void recomp_rep_movs(uint32_t edi, uint32_t esi, uint32_t n, uint32_t esz, int df) {
+static inline void recomp_rep_movs(uint32_t dst_va, uint32_t src_va, uint32_t n, uint32_t esz, int df) {
     uint32_t b = n * esz;
 #ifdef RECOMP_DOS32_VGA
-    if (edi - 0xA0000u < 0x10000u && recomp_vga_movs(edi, esi, n, esz, df)) return;
+    if (dst_va - 0xA0000u < 0x10000u && recomp_vga_movs(dst_va, src_va, n, esz, df)) return;
 #endif
-    if (df > 0 ? edi - esi >= b : esi - edi >= b) {
-        if (df > 0) memmove((void*)ADDR(edi), (void*)ADDR(esi), b);
-        else memmove((void*)ADDR(edi - b + esz), (void*)ADDR(esi - b + esz), b);
+    if (df > 0 ? dst_va - src_va >= b : src_va - dst_va >= b) {
+        if (df > 0) memmove((void*)ADDR(dst_va), (void*)ADDR(src_va), b);
+        else memmove((void*)ADDR(dst_va - b + esz), (void*)ADDR(src_va - b + esz), b);
         return;
     }
-    for (uint32_t i = 0; i < n; i++, edi += df * esz, esi += df * esz)
-        memcpy((void*)ADDR(edi), (void*)ADDR(esi), esz);
+    for (uint32_t i = 0; i < n; i++, dst_va += df * esz, src_va += df * esz)
+        memcpy((void*)ADDR(dst_va), (void*)ADDR(src_va), esz);
 }
 
 /* ============================================================
@@ -798,7 +832,7 @@ static inline uint32_t recomp_eflags_setcf(uint32_t kind, uint32_t a, uint32_t b
  * wants them thread-local instead.
  * ============================================================ */
 
-extern RECOMP_HOSTDATA uint64_t g_mm[8];
+/* MMX registers live in g_guest_cpu.mm[8]. */
 
 #define MM_W(v, i)  ((int16_t)((uint64_t)(v) >> ((i) * 16)))
 #define MM_D(v, i)  ((int32_t)((uint64_t)(v) >> ((i) * 32)))
@@ -993,19 +1027,9 @@ static inline uint64_t mmx_packsswb(uint64_t a, uint64_t b) {
  * cvtsd2si and cvtps2pi. Exceptions stay masked, FTZ/DAZ are not modelled.
  * ============================================================ */
 
-typedef union {
-    float    f32[4];
-    double   f64[2];
-    uint64_t u64[2];
-    uint32_t u32[4];
-    int32_t  i32[4];
-    uint16_t u16[8];
-    int16_t  i16[8];
-    uint8_t  u8[16];
-} xmm_t;
+/* xmm_t defined above guest_cpu_t */
 
-extern RECOMP_HOSTDATA xmm_t    g_xmm[8];
-extern RECOMP_HOSTDATA uint32_t g_mxcsr;
+/* g_xmm and g_mxcsr live in g_guest_cpu. */
 
 static inline xmm_t xmm_ld(uint32_t a) { xmm_t v; memcpy(&v, (const void*)ADDR(a), 16); return v; }
 static inline void  xmm_st(uint32_t a, xmm_t v) { memcpy((void*)ADDR(a), &v, 16); }
@@ -1518,8 +1542,36 @@ void recomp_eh_pop(recomp_ehframe_t* f);
 /* A guest longjmp (setjmp's other half): the frame whose body owns guest
  * stack address esp, and the jump back into it at resume, with the guest
  * registers already set. Never returns. */
-recomp_ehframe_t* recomp_eh_owner(uint32_t esp);
+recomp_ehframe_t* recomp_eh_owner(uint32_t esp_va);
 void recomp_eh_resume(recomp_ehframe_t* f, uint32_t resume);
+/* Guest setjmp/longjmp. The lifter replaces each call to the guest setjmp
+ * with RECOMP_GUEST_SETJMP(): the host setjmp must sit in the calling body.
+ * recomp_sjlj_longjmp (the longjmp shim) jumps back to it. Games also use the
+ * pair as coroutines: they copy a suspended routine's stack away and back and
+ * longjmp into frames that were left. The runtime does the same with the host
+ * stack: it saves the part a longjmp abandons and puts it back, at the same
+ * addresses, before jumping into it again. */
+jmp_buf *recomp_sjlj_arm(uint32_t jbva, uintptr_t host_sp);
+void recomp_sjlj_resumed(void);
+void recomp_sjlj_longjmp(uint32_t jbva, uint32_t val);
+#if defined(__aarch64__)
+#define RECOMP_HOST_SP(v_) __asm__ volatile("mov %0, sp" : "=r"(v_))
+#elif defined(__x86_64__)
+#define RECOMP_HOST_SP(v_) __asm__ volatile("movq %%rsp, %0" : "=r"(v_))
+#elif defined(__i386__)
+#define RECOMP_HOST_SP(v_) __asm__ volatile("movl %%esp, %0" : "=r"(v_))
+#else
+#define RECOMP_HOST_SP(v_) ((v_) = (uintptr_t)__builtin_frame_address(0))
+#endif
+/* At the guest call: g_esp points at the arguments, the first is the jmp_buf. */
+#define RECOMP_GUEST_SETJMP() do {                                            \
+    uintptr_t _sjsp;                                                          \
+    RECOMP_REGS_OUT();                                                        \
+    RECOMP_HOST_SP(_sjsp);                                                    \
+    if (_setjmp(*recomp_sjlj_arm(MEM32(g_esp), _sjsp))) recomp_sjlj_resumed();\
+    else g_eax = 0;                                                           \
+    RECOMP_REGS_IN(); _flag_k = FK_NONE; RECOMP_X87_CLEAR();                  \
+} while (0)
 #define RECOMP_EH_ENTER() RECOMP_EH_FRAME(4u, NULL)
 /* A body that installs an MSVC exception frame (__try or C++ try): `off` and
  * `list` as in recomp_ehframe_t (tools/lift/eh32.py works them out). A guest

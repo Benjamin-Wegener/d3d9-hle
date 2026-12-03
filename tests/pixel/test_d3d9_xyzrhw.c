@@ -299,9 +299,9 @@ int main(void) {
         ok("DrawPrimitiveUP-rhw: corner yellow (inside quad)", px[0] == 0xFFFFFF00u);
     }
 
-    /* ── Test 7: Clear + Scissor mit XYZRHW ────────────────────────────── */
+    /* ── Test 7: Clear + scissor with XYZRHW ────────────────────────────── */
     {
-        /* Der Scissor begrenzt den XYZRHW-Draw; Clear bleibt unbeeinflusst. */
+        /* The scissor limits the XYZRHW draw; Clear is not affected. */
         int32_t r[4] = { 16, 16, 48, 48 };
         call("IDirect3DDevice9::SetScissorRect", 2,
              (uint32_t[]){ dev, A(G_copy(r, sizeof r)) });

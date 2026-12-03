@@ -5,7 +5,7 @@
 
 /* First step of the compiled-effect framework: the shared parameter pool that
  * ID3DXEffect methods read and write. No d3d9 device and no D3DX math needed.
- * Register in the host (reported as FÜR HAUPT). */
+ * Register it in the host. */
 extern const win32hle_shim win32hle_d3d9fx[];
 
 /* Shared parameter pool */

@@ -208,6 +208,6 @@ int main(void) {
         if (*cp) hle_call_guest(MEM32(MEM32(*cp) + 8u), 1, (uint32_t[]){ *cp });
     }
 
-    printf(fails == 0 ? "test_d3d9_fx_quelltext: OK\n" : "test_d3d9_fx_quelltext: FAILED\n");
+    printf(fails == 0 ? "test_d3d9_fx_source_text: OK\n" : "test_d3d9_fx_source_text: FAILED\n");
     return fails != 0;
 }

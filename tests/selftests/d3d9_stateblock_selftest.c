@@ -551,12 +551,12 @@ int main(void) {
         set_sampler(dev, 1, 4); set_sampler(dev, 13, 8);              /* ADDRESSU: pixel, DMAPOFFSET: vertex */
         uint32_t pb = create_sb(dev, D3DSBT_PIXELSTATE);
         uint32_t vb_ = create_sb(dev, D3DSBT_VERTEXSTATE);
-        set_rs(dev, 14, 0); set_rs(dev, 15, 0); set_rs(dev, 23, 8); set_rs(dev, 22, 0); set_rs(dev, 28, 0);
+        set_rs(dev, 14, 0); set_rs(dev, 15, 0); set_rs(dev, 23, 8); set_rs(dev, 22, 1); set_rs(dev, 28, 0);
         set_tss(dev, 1, 0); set_tss(dev, 11, 0); set_sampler(dev, 1, 0); set_sampler(dev, 13, 0);
         apply_sb(pb);
         ok("PIXEL block restores ZWRITEENABLE/ALPHATESTENABLE/ZFUNC",
            D->render_states[14] == 1 && D->render_states[15] == 1 && D->render_states[23] == 3);
-        ok("PIXEL block leaves CULLMODE/FOGENABLE alone", D->render_states[22] == 0 && D->render_states[28] == 0);
+        ok("PIXEL block leaves CULLMODE/FOGENABLE alone", D->render_states[22] == 1 && D->render_states[28] == 0);
         ok("PIXEL block: COLOROP and sampler ADDRESSU restored, TEXCOORDINDEX and DMAPOFFSET not",
            D->texture_stage_states[0][1] == 5 && D->texture_stage_states[0][11] == 0 &&
            D->sampler_states[0][1] == 4 && D->sampler_states[0][13] == 0);

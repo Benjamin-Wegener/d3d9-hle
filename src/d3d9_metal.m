@@ -79,7 +79,8 @@ typedef struct {
  * CheckDeviceFormat, so an unsupported value is an error, never a fallback. */
 static int depth_format_to_mtl(uint32_t d3dfmt, MTLPixelFormat *out, int *stencil) {
     switch (d3dfmt) {
-    case D3DFMT_D16:           *out = MTLPixelFormatDepth16Unorm; *stencil = 0; return 1;
+    case D3DFMT_D16:
+    case D3DFMT_D16_LOCKABLE:  *out = MTLPixelFormatDepth16Unorm; *stencil = 0; return 1;
     case D3DFMT_D24X8:
     case D3DFMT_D32:
     case D3DFMT_D32F_LOCKABLE: *out = MTLPixelFormatDepth32Float; *stencil = 0; return 1;
@@ -140,16 +141,23 @@ static void apply_msaa_resolve(MTLRenderPassDescriptor *rpd) {
 static id<MTLTexture> g_bound_texture = nil;   /* sampler slot 0 */
 static id<MTLTexture> g_samplers[16];           /* sampler slots 0..15 */
 static id<MTLTexture> g_samplers_srgb[16];      /* sRGB views of the same textures */
-static id<MTLSamplerState> g_sampler = nil;
-static uint32_t g_samp_min = 1; /* D3DTEXF_POINT */
-static uint32_t g_samp_mag = 1;
-static uint32_t g_samp_mip = 0; /* D3DTEXF_NONE */
-static uint32_t g_samp_aniso = 1;             /* D3DSAMP_MAXANISOTROPY */
+/* D3D9 sampler states are per stage (D3DSAMP_*, stages 0..15). Every stage
+ * keeps its own filter, address and border state and its own MTLSamplerState;
+ * defaults follow the public D3D9 defaults (POINT filters, no mip filter,
+ * D3DTADDRESS_WRAP, anisotropy 1). */
+static id<MTLSamplerState> g_sampler_a[16];
+static uint32_t g_samp_min_a[16], g_samp_mag_a[16], g_samp_mip_a[16], g_samp_aniso_a[16];
+static uint32_t g_samp_addr_u_a[16], g_samp_addr_v_a[16], g_samp_addr_w_a[16], g_samp_border_a[16];
+static uint32_t g_samp_max_mip_a[16];
 static int g_samp_srgb = 0;                   /* D3DSAMP_SRGBTEXTURE */
-static uint32_t g_samp_addr_u = 3; /* D3DTADDRESS_CLAMP */
-static uint32_t g_samp_addr_v = 3;
-static uint32_t g_samp_addr_w = 3;
-static uint32_t g_samp_border = 0;            /* D3DCOLOR, only logged */
+static void samp_defaults_init(void) {
+    for (int i = 0; i < 16; i++) {
+        g_samp_min_a[i] = 1; g_samp_mag_a[i] = 1; g_samp_mip_a[i] = 0; g_samp_aniso_a[i] = 1;
+        g_samp_addr_u_a[i] = g_samp_addr_v_a[i] = g_samp_addr_w_a[i] = 1; /* D3DTADDRESS_WRAP */
+        g_samp_border_a[i] = 0;
+        g_samp_max_mip_a[i] = 0;
+    }
+}
 
 /* Shader constants uploaded to [[buffer(1..3)]] for both shader stages. */
 static float g_vs_const_f[256][4], g_ps_const_f[256][4];
@@ -275,6 +283,15 @@ static const char *s_textured_ps =
 static uint32_t g_blend_enable = 0, g_src_blend = 5, g_dst_blend = 6;
 static uint32_t g_blend_op = 1;               /* D3DBLENDOP_ADD */
 void hle_d3d9_metal_set_blend_op(uint32_t op) { g_blend_op = op >= 1u && op <= 5u ? op : 1u; }
+/* D3DRS_BLENDFACTOR as normalized RGBA floats (D3DCOLOR ARGB order in memory:
+ * low byte blue, then green, red, high byte alpha). */
+static float g_blend_color[4] = { 1.0f, 1.0f, 1.0f, 1.0f };
+void hle_d3d9_metal_set_blend_color(uint32_t argb) {
+    g_blend_color[0] = ((argb >> 16) & 0xFFu) / 255.0f;
+    g_blend_color[1] = ((argb >> 8) & 0xFFu) / 255.0f;
+    g_blend_color[2] = (argb & 0xFFu) / 255.0f;
+    g_blend_color[3] = ((argb >> 24) & 0xFFu) / 255.0f;
+}
 static uint32_t g_cwm = 0xF;   /* D3DRS_COLORWRITEENABLE: RGBA by default */
 static uint32_t g_z_enable = 0, g_z_write = 0, g_z_func = 4;
 static uint32_t g_cull_mode = 0, g_scissor_enable = 0;
@@ -312,25 +329,26 @@ static id<MTLSamplerState> g_sampler_cache[MAX_SAMPLER_CACHE];
 static uint64_t g_sampler_keys[MAX_SAMPLER_CACHE];
 static int g_sampler_n = 0;
 
-static uint32_t normalized_border(void) {
-    if ((g_samp_addr_u != 4 && g_samp_addr_v != 4 && g_samp_addr_w != 4)) return 0;
-    uint8_t a = (uint8_t)(g_samp_border >> 24);
-    uint8_t r = (uint8_t)(g_samp_border >> 16);
-    uint8_t g = (uint8_t)(g_samp_border >> 8);
-    uint8_t b = (uint8_t)g_samp_border;
+static uint32_t normalized_border(uint32_t s) {
+    if ((g_samp_addr_u_a[s] != 4 && g_samp_addr_v_a[s] != 4 && g_samp_addr_w_a[s] != 4)) return 0;
+    uint8_t a = (uint8_t)(g_samp_border_a[s] >> 24);
+    uint8_t r = (uint8_t)(g_samp_border_a[s] >> 16);
+    uint8_t g = (uint8_t)(g_samp_border_a[s] >> 8);
+    uint8_t b = (uint8_t)g_samp_border_a[s];
     if (a == 0) return 0;
     if (r == 0 && g == 0 && b == 0 && a == 255) return 1;
     if (r == 255 && g == 255 && b == 255 && a == 255) return 2;
     return 0; /* custom colors are mapped to TransparentBlack by Metal */
 }
 
-static uint64_t sampler_state_key(void) {
-    uint32_t aniso = (g_samp_min == 3 || g_samp_mag == 3) ?
-                     (g_samp_aniso > 16u ? 16u : g_samp_aniso) : 0u;
-    uint32_t v[8] = { g_samp_min, g_samp_mag, g_samp_mip, aniso,
-                      g_samp_addr_u, g_samp_addr_v, g_samp_addr_w, normalized_border() };
+static uint64_t sampler_state_key(uint32_t s) {
+    uint32_t aniso = (g_samp_min_a[s] == 3 || g_samp_mag_a[s] == 3) ?
+                     (g_samp_aniso_a[s] > 16u ? 16u : g_samp_aniso_a[s]) : 0u;
+    uint32_t v[9] = { g_samp_min_a[s], g_samp_mag_a[s], g_samp_mip_a[s], aniso,
+                      g_samp_addr_u_a[s], g_samp_addr_v_a[s], g_samp_addr_w_a[s], normalized_border(s),
+                      g_samp_max_mip_a[s] };
     uint64_t h = 1469598103934665603ull;
-    for (int i = 0; i < 8; i++) { h ^= v[i]; h *= 1099511628211ull; }
+    for (int i = 0; i < 9; i++) { h ^= v[i]; h *= 1099511628211ull; }
     return h;
 }
 
@@ -415,6 +433,12 @@ static MTLBlendFactor blend_factor(uint32_t d3d) {
     case 8:  return MTLBlendFactorOneMinusDestinationAlpha;
     case 9:  return MTLBlendFactorDestinationColor;
     case 10: return MTLBlendFactorOneMinusDestinationColor;
+    case 11: return MTLBlendFactorSourceAlphaSaturated;
+    case 14: return MTLBlendFactorBlendColor;
+    case 15: return MTLBlendFactorOneMinusBlendColor;
+    /* 12/13 (BOTHSRCALPHA/BOTHINVSRCALPHA) are obsolete legacy modes with no
+     * Metal equivalent; the device refuses draws that use them (see
+     * dev9_draw_blocked) instead of silently mapping them to One. */
     default: return MTLBlendFactorOne;
     }
 }
@@ -1080,6 +1104,7 @@ static const d3d9_gpu_ops_t s_ops = {
     hle_d3d9_metal_set_stencil_state,
     hle_d3d9_metal_set_vsync,
     hle_d3d9_metal_set_blend_op,
+    hle_d3d9_metal_set_blend_color,
 };
 
 /* Register the backend at load time. Creating the Metal device stays lazy in
@@ -1123,23 +1148,22 @@ int hle_d3d9_metal_enable(void) {
         g_default_bundle = make_bundle(s_default_shader, s_default_shader, "vs_main", "ps_main", 0);
         g_textured_bundle = make_bundle(s_default_shader, s_textured_ps, "vs_main", "ps_tex", 0);
 
+        samp_defaults_init();
         MTLSamplerDescriptor *sd = [[MTLSamplerDescriptor alloc] init];
         sd.minFilter = MTLSamplerMinMagFilterNearest;
         sd.magFilter = MTLSamplerMinMagFilterNearest;
-        sd.sAddressMode = d3d9_mtl_address(g_samp_addr_u);
-        sd.tAddressMode = d3d9_mtl_address(g_samp_addr_v);
-        sd.rAddressMode = d3d9_mtl_address(g_samp_addr_w);
-        /* D3DTEXF_ANISOTROPIC on either filter selects anisotropic sampling;
-         * Metal caps it at the device's maxAnisotropy. */
-        if (g_samp_min == 3 || g_samp_mag == 3)
-            sd.maxAnisotropy = g_samp_aniso > 16u ? 16u : g_samp_aniso;
-        g_sampler = [g_dev newSamplerStateWithDescriptor:sd];
+        sd.sAddressMode = d3d9_mtl_address(g_samp_addr_u_a[0]);
+        sd.tAddressMode = d3d9_mtl_address(g_samp_addr_v_a[0]);
+        sd.rAddressMode = d3d9_mtl_address(g_samp_addr_w_a[0]);
+        id<MTLSamplerState> def = [g_dev newSamplerStateWithDescriptor:sd];
         [sd release];
-        if (g_sampler && g_sampler_n < MAX_SAMPLER_CACHE) {
-            g_sampler_cache[g_sampler_n] = [g_sampler retain];
-            g_sampler_keys[g_sampler_n] = sampler_state_key();
+        for (int i = 0; i < 16; i++) g_sampler_a[i] = def ? [def retain] : nil;
+        if (def && g_sampler_n < MAX_SAMPLER_CACHE) {
+            g_sampler_cache[g_sampler_n] = [def retain];
+            g_sampler_keys[g_sampler_n] = sampler_state_key(0);
             g_sampler_n++;
         }
+        if (def) [def release];
 
         g_metal_active = 1;
         hle_d3d9_set_gpu(&s_ops);
@@ -1233,7 +1257,7 @@ void hle_d3d9_metal_shutdown_device(void) {
         for (int i = 0; i < g_depth_n; i++) if (g_depth_states[i]) [g_depth_states[i] release];
         g_depth_n = 0;
         invalidate_sampler_cache();
-        if (g_sampler) { [g_sampler release]; g_sampler = nil; }
+        for (int i = 0; i < 16; i++) if (g_sampler_a[i]) { [g_sampler_a[i] release]; g_sampler_a[i] = nil; }
         if (g_cmd_queue) { [g_cmd_queue release]; g_cmd_queue = nil; }
         if (g_dev) { [g_dev release]; g_dev = nil; }
         g_metal_active = 0;
@@ -1491,7 +1515,7 @@ void hle_d3d9_metal_set_window(void *sdl_window) {
         if (!sdl_window || !SDL_WasInit(SDL_INIT_VIDEO)) return;
         const char *drv = SDL_GetCurrentVideoDriver();
         if (drv && !strcmp(drv, "dummy")) {
-            fprintf(stderr, "[d3d9_metal] SDL dummy-Treiber: kein Fenster-Display\n");
+            fprintf(stderr, "[d3d9_metal] SDL dummy driver: no window display\n");
             return;
         }
         SDL_Window *w = (SDL_Window *)sdl_window;
@@ -1504,7 +1528,7 @@ void hle_d3d9_metal_set_window(void *sdl_window) {
             SDL_Metal_DestroyView(view);
             return;
         }
-        if (g_dev) layer.device = g_dev;   /* sonst liefert nextDrawable nil */
+        if (g_dev) layer.device = g_dev;   /* otherwise nextDrawable returns nil */
         layer.framebufferOnly = NO;   /* drawable readback for tests */
         layer.pixelFormat = MTLPixelFormatBGRA8Unorm;
         layer.displaySyncEnabled = g_vsync_enabled ? YES : NO;
@@ -1582,7 +1606,7 @@ static void display_drawable(void) {
         if (!CGSizeEqualToSize(g_layer.drawableSize, dsize)) [g_layer setDrawableSize:dsize];
         id<CAMetalDrawable> drawable = [g_layer nextDrawable];
         if (!drawable || !drawable.texture) {
-            fprintf(stderr, "[d3d9_metal] Present: kein CAMetalDrawable\n");
+            fprintf(stderr, "[d3d9_metal] Present: no CAMetalDrawable\n");
             return;
         }
         id<MTLRenderPipelineState> pipe = blit_pipeline();
@@ -1740,7 +1764,15 @@ static MTLPixelFormat d3d_to_mtl_format(uint32_t fmt) {
         return MTLPixelFormatR32Float;
     case D3DFMT_G16R16F:
         return MTLPixelFormatRG16Float;
+    case D3DFMT_UNKNOWN:
+    case D3DFMT_MULTI2_ARGB8:
+        /* Honest: these have no texture representation at all. Callers must
+         * check and return NOTAVAILABLE instead of a fake BGRA8 texture. */
+        return MTLPixelFormatInvalid;
     default:
+        /* 16-bit/luminance and other convertible formats are emulated as
+         * BGRA8 with CPU-side conversion (d3d9_format_to_bgra8). This is a
+         * documented emulation, not a fake: sampling matches the D3D9 colour. */
         return MTLPixelFormatBGRA8Unorm;
     }
 }
@@ -1789,6 +1821,10 @@ void *hle_d3d9_metal_create_texture(uint32_t width, uint32_t height, uint32_t fo
         if (levels == 0) levels = maxLevels;
         if (levels > maxLevels) levels = maxLevels;
         MTLPixelFormat mtl_fmt = d3d_to_mtl_format(format);
+        if (mtl_fmt == MTLPixelFormatInvalid) {
+            fprintf(stderr, "[d3d9_metal] create_texture: unsupported format %u\n", format);
+            return NULL;
+        }
         MTLTextureDescriptor *desc = nil;
         if (is_cube) {
             desc = [MTLTextureDescriptor textureCubeDescriptorWithPixelFormat:mtl_fmt
@@ -1815,6 +1851,10 @@ void *hle_d3d9_metal_create_volume_texture(uint32_t width, uint32_t height, uint
 
     @autoreleasepool {
         MTLPixelFormat mtl_fmt = d3d_to_mtl_format(format);
+        if (mtl_fmt == MTLPixelFormatInvalid) {
+            fprintf(stderr, "[d3d9_metal] create_volume_texture: unsupported format %u\n", format);
+            return NULL;
+        }
         MTLTextureDescriptor *desc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:mtl_fmt
                                                                                         width:width ? width : 1
                                                                                        height:height ? height : 1
@@ -1882,8 +1922,22 @@ void hle_d3d9_metal_destroy_texture(void *tex) {
     }
 }
 
+/* Texture upload counters for HLE_PERF_SPLIT=1 attribution (see Present).
+ * Counting is always on (two integer adds); only the extended output line
+ * is gated behind the environment switch. */
+static uint64_t g_tex_uploads, g_tex_upload_bytes;
+void hle_d3d9_metal_upload_stats(uint64_t *uploads, uint64_t *bytes) {
+    if (uploads) *uploads = g_tex_uploads;
+    if (bytes) *bytes = g_tex_upload_bytes;
+}
 void hle_d3d9_metal_upload_texture(void *tex, int face, int level, const void *bytes, uint32_t bytes_per_row) {
     if (!tex || !bytes) return;
+    { id<MTLTexture> mt = (id<MTLTexture>)tex;
+      NSUInteger uw = mt.width >> level; if (uw == 0) uw = 1;
+      NSUInteger uh = mt.height >> level; if (uh == 0) uh = 1;
+      g_tex_uploads++;
+      g_tex_upload_bytes += (uint64_t)uh * (uint64_t)bytes_per_row;
+      (void)uw; }
     @autoreleasepool {
         flush_gpu();
         id<MTLTexture> mtl_tex = (id<MTLTexture>)tex;
@@ -2082,11 +2136,11 @@ static id<MTLRenderPipelineState> select_pipeline(void *pipe) {
     return bundle_pipeline(b);
 }
 
-/* D3D9: Lock/Unlock ohne NOOVERWRITE darf bereits aufgezeichnete Draws nicht
- * veraendern. Die Draws laufen hier erst beim Commit (Present/flush) auf der
- * GPU, der Upload schreibt aber sofort in den geteilten MTLBuffer. Darum wird
- * beim Binden eine Kopie des aktuellen Inhalts verwendet; der Command Buffer
- * haelt sie bis zum Ende fest (retainedReferences). */
+/* D3D9: Lock/Unlock without NOOVERWRITE must not change draws that are
+  * already recorded. The draws only run on the GPU at commit time
+  * (Present/flush), but the upload writes the shared MTLBuffer at once. So
+  * binding uses a copy of the current contents; the command buffer keeps
+  * it alive until it finishes (retainedReferences). */
 static id<MTLBuffer> snap_buffer(void *buf) {
     if (!buf || !g_dev) return (id<MTLBuffer>)buf;
     id<MTLBuffer> src = (id<MTLBuffer>)buf;
@@ -2110,6 +2164,11 @@ static id<MTLBuffer> snap_buffer(void *buf) {
 static void prepare_encoder(id<MTLRenderPipelineState> pipe, void *vb, pipe_bundle_t *bundle) {
     [g_curr_encoder setRenderPipelineState:pipe];
     [g_curr_encoder setCullMode:cull_mode(g_cull_mode)];
+    /* D3DRS_BLENDFACTOR (D3DBLEND_BLENDFACTOR/INVBLENDFACTOR): the factor is
+     * encoder state in Metal, not pipeline state, so it is set here for every
+     * draw instead of being baked into the pipeline key. */
+    [g_curr_encoder setBlendColorRed:g_blend_color[0] green:g_blend_color[1]
+                               blue:g_blend_color[2] alpha:g_blend_color[3]];
     id<MTLDepthStencilState> ds = current_depth_state();
     if (ds) [g_curr_encoder setDepthStencilState:ds];
     if (g_stencil_enable && g_ds_has_stencil)
@@ -2162,7 +2221,7 @@ static void prepare_encoder(id<MTLRenderPipelineState> pipe, void *vb, pipe_bund
     for (uint32_t i = 0; i < 16; i++) {
         if (!g_samplers[i]) continue;
         [g_curr_encoder setFragmentTexture:(g_samp_srgb && g_samplers_srgb[i]) ? g_samplers_srgb[i] : g_samplers[i] atIndex:i];
-        [g_curr_encoder setFragmentSamplerState:g_sampler atIndex:i];
+        [g_curr_encoder setFragmentSamplerState:g_sampler_a[i] atIndex:i];
     }
 }
 
@@ -2476,10 +2535,10 @@ static MTLSamplerAddressMode d3d9_mtl_address(uint32_t mode) {
     }
 }
 
-/* D3DCOLOR = 0xAARRGGBB -> MTLSamplerBorderColor. Metal kennt nur die
- * Standard-Farben TransparentBlack/OpaqueBlack/OpaqueWhite; beliebige
- * Custom-Farben werden nicht unterstützt und fallen auf TransparentBlack
- * zurück (dazu wird geloggt). Quelle: Apple MTLSamplerBorderColor-Doku. */
+/* D3DCOLOR = 0xAARRGGBB -> MTLSamplerBorderColor. Metal only knows the
+  * standard colours TransparentBlack/OpaqueBlack/OpaqueWhite; arbitrary
+  * custom colours are not supported and fall back to TransparentBlack
+  * (which is logged). Source: Apple MTLSamplerBorderColor documentation. */
 static MTLSamplerBorderColor d3d9_mtl_border_color(uint32_t d3dcolor) {
     uint8_t a = (uint8_t)(d3dcolor >> 24);
     uint8_t r = (uint8_t)(d3dcolor >> 16);
@@ -2488,52 +2547,53 @@ static MTLSamplerBorderColor d3d9_mtl_border_color(uint32_t d3dcolor) {
     if (a == 0) return MTLSamplerBorderColorTransparentBlack;
     if (r == 0 && g == 0 && b == 0 && a == 255) return MTLSamplerBorderColorOpaqueBlack;
     if (r == 255 && g == 255 && b == 255 && a == 255) return MTLSamplerBorderColorOpaqueWhite;
-    fprintf(stderr, "[d3d9_metal] Border color 0x%08X: Metal kann keine beliebige Custom-Border-Farbe, verwende TransparentBlack\n", d3dcolor);
+    fprintf(stderr, "[d3d9_metal] Border color 0x%08X: Metal has no arbitrary border colour, using TransparentBlack\n", d3dcolor);
     return MTLSamplerBorderColorTransparentBlack;
 }
 
-static void d3d9_metal_rebuild_sampler(void) {
+static void d3d9_metal_rebuild_sampler(uint32_t st) {
     if (!g_dev) return;
-    uint64_t key = sampler_state_key();
+    uint64_t key = sampler_state_key(st);
     for (int i = 0; i < g_sampler_n; i++) {
         if (g_sampler_keys[i] == key && g_sampler_cache[i]) {
             id<MTLSamplerState> cached = g_sampler_cache[i];
             sampler_cache_touch(i);
-            if (g_sampler != cached) {
-                if (g_sampler) [g_sampler release];
-                g_sampler = [cached retain];
+            if (g_sampler_a[st] != cached) {
+                if (g_sampler_a[st]) [g_sampler_a[st] release];
+                g_sampler_a[st] = [cached retain];
             }
             return; /* redundant SetSamplerState: no Metal allocation */
         }
     }
     @autoreleasepool {
         MTLSamplerDescriptor *sd = [[MTLSamplerDescriptor alloc] init];
-        sd.minFilter = d3d9_mtl_filter(g_samp_min);
-        sd.magFilter = d3d9_mtl_filter(g_samp_mag);
-        sd.mipFilter = d3d9_mtl_mip(g_samp_mip);
-        sd.sAddressMode = d3d9_mtl_address(g_samp_addr_u);
-        sd.tAddressMode = d3d9_mtl_address(g_samp_addr_v);
-        sd.rAddressMode = d3d9_mtl_address(g_samp_addr_w);
-        /* D3DTADDRESS_BORDER: Metal hat keinen "clamp to border with custom
-         * color"-Modus. sd.borderColor wird gesetzt, sobald U/V/W auf BORDER
-         * steht; ob Metal die Farbe tatsächlich anwendet, hängt vom Device ab. */
-        if (g_samp_addr_u == 4 || g_samp_addr_v == 4 || g_samp_addr_w == 4) {
-            sd.borderColor = d3d9_mtl_border_color(g_samp_border);
+        sd.minFilter = d3d9_mtl_filter(g_samp_min_a[st]);
+        sd.magFilter = d3d9_mtl_filter(g_samp_mag_a[st]);
+        sd.mipFilter = d3d9_mtl_mip(g_samp_mip_a[st]);
+        sd.lodMinClamp = (float)g_samp_max_mip_a[st];
+        sd.sAddressMode = d3d9_mtl_address(g_samp_addr_u_a[st]);
+        sd.tAddressMode = d3d9_mtl_address(g_samp_addr_v_a[st]);
+        sd.rAddressMode = d3d9_mtl_address(g_samp_addr_w_a[st]);
+        /* D3DTADDRESS_BORDER: Metal has no "clamp to border with custom
+          * color" mode. sd.borderColor is set as soon as U, V or W is BORDER;
+          * whether Metal really applies the colour depends on the device. */
+        if (g_samp_addr_u_a[st] == 4 || g_samp_addr_v_a[st] == 4 || g_samp_addr_w_a[st] == 4) {
+            sd.borderColor = d3d9_mtl_border_color(g_samp_border_a[st]);
             fprintf(stderr, "[d3d9_metal] BORDER address mode, border color 0x%08X -> %s\n",
-                g_samp_border,
+                g_samp_border_a[st],
                 sd.borderColor == MTLSamplerBorderColorTransparentBlack ? "TransparentBlack" :
                 sd.borderColor == MTLSamplerBorderColorOpaqueBlack ? "OpaqueBlack" :
                 sd.borderColor == MTLSamplerBorderColorOpaqueWhite ? "OpaqueWhite" : "Custom");
         }
         /* D3DTEXF_ANISOTROPIC on either filter selects anisotropic sampling;
          * Metal caps it at the device's maxAnisotropy. */
-        if (g_samp_min == 3 || g_samp_mag == 3)
-            sd.maxAnisotropy = g_samp_aniso > 16u ? 16u : g_samp_aniso;
+        if (g_samp_min_a[st] == 3 || g_samp_mag_a[st] == 3)
+            sd.maxAnisotropy = g_samp_aniso_a[st] > 16u ? 16u : g_samp_aniso_a[st];
         id<MTLSamplerState> ns = [g_dev newSamplerStateWithDescriptor:sd];
         [sd release];
         if (ns) {
-            if (g_sampler) [g_sampler release];
-            g_sampler = ns; /* transfers the +1 from newSamplerStateWithDescriptor */
+            if (g_sampler_a[st]) [g_sampler_a[st] release];
+            g_sampler_a[st] = ns; /* transfers the +1 from newSamplerStateWithDescriptor */
             if (g_sampler_n >= MAX_SAMPLER_CACHE) {
                 /* Evict the least recently used entry before adding a new one. */
                 if (g_sampler_cache[0]) [g_sampler_cache[0] release];
@@ -2562,22 +2622,28 @@ static void rebuild_srgb_views(void) {
 }
 
 void hle_d3d9_metal_set_sampler_state(uint32_t stage, uint32_t type, uint32_t value) {
-    (void)stage; /* global sampler used for all stages currently */
+    if (stage >= 16) return;   /* vertex-texture samplers are not mapped */
     /* D3DSAMP: ADDRESSU=1, ADDRESSV=2, ADDRESSW=3, BORDERCOLOR=4,
      * MAGFILTER=5, MINFILTER=6, MIPFILTER=7, MAXANISOTROPY=8,
      * MIPMAPLODBIAS=9, MAXMIPLEVEL=10, SRGBTEXTURE=11 */
-    if (type == 1) { g_samp_addr_u = value ? value : 3; }
-    else if (type == 2) { g_samp_addr_v = value ? value : 3; }
-    else if (type == 3) { g_samp_addr_w = value ? value : 3; }
-    else if (type == 4) { g_samp_border = value; }
-    else if (type == 5) g_samp_mag = value;
-    else if (type == 6) g_samp_min = value;
-    else if (type == 7) g_samp_mip = value;
+    if (type == 1) { g_samp_addr_u_a[stage] = value ? value : 1; }
+    else if (type == 2) { g_samp_addr_v_a[stage] = value ? value : 1; }
+    else if (type == 3) { g_samp_addr_w_a[stage] = value ? value : 1; }
+    else if (type == 4) { g_samp_border_a[stage] = value; }
+    else if (type == 5) g_samp_mag_a[stage] = value;
+    else if (type == 6) g_samp_min_a[stage] = value;
+    else if (type == 7) g_samp_mip_a[stage] = value;
+    else if (type == 10) {
+        if (g_samp_max_mip_a[stage] == value) return;
+        g_samp_max_mip_a[stage] = value;
+        d3d9_metal_rebuild_sampler(stage);
+        return;
+    }
     else if (type == 8) {
         uint32_t a = value ? value : 1u;
-        if (g_samp_aniso == a) return; /* idempotent: no Metal allocation */
-        g_samp_aniso = a;
-        d3d9_metal_rebuild_sampler();
+        if (g_samp_aniso_a[stage] == a) return; /* idempotent: no Metal allocation */
+        g_samp_aniso_a[stage] = a;
+        d3d9_metal_rebuild_sampler(stage);
         return;
     } else if (type == 11) {
         uint32_t srgb = value ? 1u : 0u;
@@ -2590,7 +2656,7 @@ void hle_d3d9_metal_set_sampler_state(uint32_t stage, uint32_t type, uint32_t va
         rebuild_srgb_views();
         return;
     } else return;
-    d3d9_metal_rebuild_sampler();
+    d3d9_metal_rebuild_sampler(stage);
 }
 
 void hle_d3d9_metal_set_sampler(uint32_t stage, void *tex) {

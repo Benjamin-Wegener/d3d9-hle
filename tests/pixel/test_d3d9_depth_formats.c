@@ -222,7 +222,7 @@ int main(void) {
         call("IDirect3DDevice9::Release", 1, (uint32_t[]){ dev });
     }
 
-    printf(fails == 0 ? "test_d3d9_tiefenformate: OK\n"
-                      : "test_d3d9_tiefenformate: FAILED\n");
+    printf(fails == 0 ? "test_d3d9_depth_formats: OK\n"
+                      : "test_d3d9_depth_formats: FAILED\n");
     return fails != 0;
 }

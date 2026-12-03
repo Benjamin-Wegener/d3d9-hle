@@ -133,6 +133,6 @@ int main(void) {
     compile_effect(src, err, sizeof err);
     check_named("CompileEffect: #include file/line in ppErrors", err, inc);
 
-    printf(fails == 0 ? "test_d3d9_fx_fehlerzeilen: OK\n" : "test_d3d9_fx_fehlerzeilen: FAILED\n");
+    printf(fails == 0 ? "test_d3d9_fx_error_lines: OK\n" : "test_d3d9_fx_error_lines: FAILED\n");
     return fails != 0;
 }

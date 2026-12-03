@@ -57,6 +57,14 @@ extern uint32_t g_vt_volume9;
 #define MAX_RENDER_STATES 256
 #define MAX_SAMPLER_STATES 16
 #define MAX_TSS 36
+/* Texture-stage state indices (public D3D9 D3DTEXTURESTAGESTATETYPE,
+ * MSDN / d3d9types.h: COLORARG0=26, ALPHAARG0=27, RESULTARG=28,
+ * CONSTANT=32). Internally consistent and documentation-conform;
+ * RESEARCH d3d9par-04 point 10. */
+#define D3DTSS_COLORARG0_INTERNAL 26u
+#define D3DTSS_ALPHAARG0_INTERNAL 27u
+#define D3DTSS_RESULTARG_INTERNAL 28u
+#define D3DTSS_CONSTANT_INTERNAL 32u
 #define MAX_VS_CONST_F 256
 #define MAX_PS_CONST_F 224
 #define D3D9_MAX_VS_CONST_I 16
@@ -152,7 +160,6 @@ typedef struct {
     /* State */
     D3DVIEWPORT9 viewport;
     D3DRECT     scissor_rect;
-    uint32_t    srgb_write;              /* D3DRS_SRGBWRITEENABLE */
     uint32_t    render_states[MAX_RENDER_STATES];
     uint32_t    sampler_states[MAX_SAMPLERS][MAX_SAMPLER_STATES];
     uint32_t    texture_stage_states[MAX_TEXTURE_STAGES][MAX_TSS];
@@ -221,11 +228,12 @@ typedef struct {
     uint32_t    pixels_va;
     int         locked;
     void       *gpu_rt;             /* Metal render target for RT surfaces */
-    void       *gpu_ds;             /* Metal depth-stencil texture for DS surfaces */
+    void       *gpu_ds;             /* Metal depth-stencil surface for DS surfaces */
     uint32_t    msaa_samples;       /* 0 = normal RT, 2/4 = multisample RT */
     void       *parent_tex;         /* pointer to d3d9_texture_ctx_t if part of texture */
     uint32_t    level;              /* mip level in parent texture */
     uint32_t    face;               /* cube face (0-5), 0 for 2D */
+    int         lockable;           /* CreateRenderTarget Lockable flag (public D3D9) */
 } d3d9_surface_ctx_t;
 
 typedef struct {
@@ -259,6 +267,11 @@ typedef struct {
     uint32_t    pool;
     uint32_t   *surfaces;           /* array of guest surface pointers */
     void       *gpu_tex;
+    /* Dirty tracking for AddDirtyRect/UpdateTexture (public D3D9 semantics:
+     * AddDirtyRect records a region, UpdateTexture copies dirty regions).
+     * One unioned rect per mip level; has_dirty=0 means full level. */
+    int32_t     dirty_rect[16][4];  /* Left,Top,Right,Bottom per level */
+    uint8_t     has_dirty[16];
 } d3d9_texture_ctx_t;
 
 typedef struct {
@@ -271,6 +284,8 @@ typedef struct {
     uint32_t    pool;
     uint32_t    surfaces[6][16];    /* 6 faces x mip levels */
     void       *gpu_tex;
+    int32_t     dirty_rect[6][16][4];
+    uint8_t     has_dirty[6][16];
 } d3d9_cubetexture_ctx_t;
 
 typedef struct {
@@ -298,6 +313,8 @@ typedef struct {
     uint32_t    pool;
     uint32_t   *volumes;            /* array of guest IDirect3DVolume9 pointers */
     void       *gpu_tex;
+    int32_t     dirty_box[16][6];   /* Left,Top,Front,Right,Bottom,Back per level */
+    uint8_t     has_dirty_box[16];
 } d3d9_volumetexture_ctx_t;
 
 typedef struct {
@@ -622,6 +639,7 @@ void sb9_abort_record(d3d9_device_ctx_t *dev);
  * Metal backend has one global sampler, so a bulk push of all stages would
  * clobber it with the last stage's defaults. */
 void d3d9_device_push_backend(const d3d9_device_ctx_t *ctx);
+void d3d9_seed_default_render_states(d3d9_device_ctx_t *ctx);
 
 /* Observability for the redundant-state fast path. A setter that stores the
  * value already present is counted as skipped; a real change as written. The

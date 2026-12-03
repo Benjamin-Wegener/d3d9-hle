@@ -34,7 +34,7 @@ void d3d_QueryInterface(void);
 #include "d3dx9_shtools.h"
 #include "d3dx9_misc.h"
 
-/* Die Surface-Helfer leben in d3dx9_surface.c und werden hier registriert. */
+/* The surface helpers live in d3dx9_surface.c and are registered here. */
 extern void s_D3DXLoadSurfaceFromMemory(void);
 extern void s_D3DXLoadSurfaceFromFileA(void);
 extern void s_D3DXLoadSurfaceFromFileInMemory(void);

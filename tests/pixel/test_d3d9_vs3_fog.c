@@ -150,6 +150,6 @@ int main(void) {
     call("IDirect3DDevice9::EndScene", 1, (uint32_t[]){ dev });
     expect("oFog=2 -> pure fog blue", 0xFF0000FFu);
 
-    printf(fails == 0 ? "test_d3d9_vs3_nebel: OK\n" : "test_d3d9_vs3_nebel: FAILED\n");
+    printf(fails == 0 ? "test_d3d9_vs3_fog: OK\n" : "test_d3d9_vs3_fog: FAILED\n");
     return fails != 0;
 }

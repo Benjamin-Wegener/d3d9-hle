@@ -112,6 +112,10 @@ int main(void) {
     ok("DrawPrimitive with separate alpha != rgb == D3DERR_NOTAVAILABLE", draw(dev) == D3DERR_NOTAVAILABLE);
     ok("SetRenderState(SRCBLENDALPHA,SRCALPHA)", set_rs(dev, D3DRS_SRCBLENDALPHA, D3DBLEND_SRCALPHA));
     ok("SetRenderState(DESTBLENDALPHA,INVSRCALPHA)", set_rs(dev, D3DRS_DESTBLENDALPHA, D3DBLEND_INVSRCALPHA));
+    /* Public rgb defaults are ONE/ZERO: match them explicitly for a true
+     * separate-alpha == rgb comparison. */
+    ok("SetRenderState(SRCBLEND,SRCALPHA)", set_rs(dev, D3DRS_SRCBLEND, D3DBLEND_SRCALPHA));
+    ok("SetRenderState(DESTBLEND,INVSRCALPHA)", set_rs(dev, D3DRS_DESTBLEND, D3DBLEND_INVSRCALPHA));
     ok("DrawPrimitive with separate alpha == rgb == D3D_OK", draw(dev) == D3D_OK);
     ok("SetRenderState(SEPARATEALPHABLENDENABLE,0)", set_rs(dev, D3DRS_SEPARATEALPHABLENDENABLE, 0));
 

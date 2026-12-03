@@ -30,10 +30,33 @@ void sc9_Release(void) {
     RET(n, 1);
 }
 
-void hle_wake_message_loop(void);   /* a host with its own message loop replaces this */
-__attribute__((weak)) void hle_wake_message_loop(void) {}
+void hle_d3d9_ft_frame_end(void);   /* d3d9_idirect3ddevice9.c: frame trace */
+void hle_wake_message_loop(void);   /* user32.c */
 void sc9_Present(void) {
-    hle_wake_message_loop();   /* a presented frame wakes the host message loop */
+    hle_wake_message_loop();   /* a presented frame wakes the game's message loop */
+    {
+        static struct timespec last;
+        struct timespec now;
+        clock_gettime(CLOCK_MONOTONIC, &now);
+        if (last.tv_sec) {
+            double ms = (now.tv_sec - last.tv_sec) * 1000.0 + (now.tv_nsec - last.tv_nsec) / 1e6;
+            uint64_t copies = 0;
+            uint64_t bytes = hle_d3d9_metal_buffer_stats(&copies);
+            uint64_t tu = 0, tb = 0;
+            hle_d3d9_metal_upload_stats(&tu, &tb);
+            if (getenv("HLE_PERF_SPLIT") && getenv("HLE_PERF_SPLIT")[0] == '1')
+                fprintf(stderr, "[perf] frame ms %.2f (%.1f fps), buffer copies %llu bytes %llu tex %llu/%llu\n",
+                        ms, ms > 0 ? 1000.0 / ms : 0.0,
+                        (unsigned long long)copies, (unsigned long long)bytes,
+                        (unsigned long long)tu, (unsigned long long)tb);
+            else
+                fprintf(stderr, "[perf] frame ms %.2f (%.1f fps), buffer copies %llu bytes %llu\n",
+                        ms, ms > 0 ? 1000.0 / ms : 0.0,
+                        (unsigned long long)copies, (unsigned long long)bytes);
+        }
+        last = now;
+    }
+    hle_d3d9_ft_frame_end();
     /* (this, pSrcRect, pDstRect, hDestWindowOverride, pDirtyRegion, dwFlags) */
     d3d9_swapchain_ctx_t *ctx = (d3d9_swapchain_ctx_t *)OBJ_CTX(A32(0));
     d3d9_device_ctx_t *dev = ctx ? (d3d9_device_ctx_t *)OBJ_CTX(ctx->device) : NULL;
@@ -91,10 +114,22 @@ void sc9_GetFrontBufferData(void) {
 
 void sc9_GetBackBuffer(void) {
     /* (this, iBackBuffer, Type, ppBackBuffer) */
+    uint32_t iBack = A32(1);
+    uint32_t type = A32(2);
     uint32_t ppBack = A32(3);
     if (!ppBack) FAIL_RET(D3DERR_INVALIDCALL, 4);
     d3d9_swapchain_ctx_t *ctx = (d3d9_swapchain_ctx_t *)OBJ_CTX(A32(0));
     d3d9_device_ctx_t *dev = ctx ? (d3d9_device_ctx_t *)OBJ_CTX(ctx->device) : NULL;
+    /* Public D3D9: iBackBuffer in 0..BackBufferCount-1, Type MONO (no stereo). */
+    const D3DPRESENT_PARAMETERS *pp = (ctx && ctx->pp.BackBufferWidth) ? &ctx->pp
+                                    : (dev ? &dev->pp : NULL);
+    uint32_t count = (pp && pp->BackBufferCount) ? pp->BackBufferCount : 1u;
+    if (iBack >= count || type != D3DBACKBUFFER_TYPE_MONO) {
+        MEM32(ppBack) = 0;
+        fprintf(stderr, "[d3d9] IDirect3DSwapChain9::GetBackBuffer: unsupported iBackBuffer=%u (count %u) / Type=%u\n",
+                iBack, count, type);
+        FAIL_RET(D3DERR_INVALIDCALL, 4);
+    }
     uint32_t bb = (ctx && ctx->backbuffer) ? ctx->backbuffer
                 : (dev ? dev->render_target : 0);
     MEM32(ppBack) = bb;

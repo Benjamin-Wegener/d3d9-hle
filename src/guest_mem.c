@@ -37,6 +37,18 @@
 /* out of guest memory: a host's log may want to know (flat: the 32-bit space
  * is small; based: the guest's 4 GB) */
 void (*hle_on_alloc_fail)(const char *what, uint32_t n);
+/* Diagnostics for guest-heap growth: user bytes currently live, total ever
+ * handed out and the peak. No behaviour change unless a test reads them. */
+uint64_t g_hle_heap_live_bytes, g_hle_heap_total_bytes, g_hle_heap_peak_bytes;
+uint64_t hle_heap_diag_live(void)  { return g_hle_heap_live_bytes; }
+uint64_t hle_heap_diag_total(void) { return g_hle_heap_total_bytes; }
+uint64_t hle_heap_diag_peak(void)  { return g_hle_heap_peak_bytes; }
+static void heap_live_add(int64_t delta) {
+    if (delta > 0 && g_hle_heap_live_bytes + (uint64_t)delta > g_hle_heap_peak_bytes)
+        g_hle_heap_peak_bytes = g_hle_heap_live_bytes + (uint64_t)delta;
+    g_hle_heap_live_bytes = (uint64_t)((int64_t)g_hle_heap_live_bytes + delta);
+}
+
 
 #ifdef HLE_FLAT
 /* ================================================================ flat */
@@ -118,11 +130,14 @@ void *hle_heap_alloc(uint32_t n, int zero) {
     uint8_t *p = (uint8_t *)(zero ? calloc(1, (size_t)n + HDR) : malloc((size_t)n + HDR));
     if (!p) { if (hle_on_alloc_fail) hle_on_alloc_fail("heap", n); return NULL; }
     ((uint32_t *)p)[0] = n, ((uint32_t *)p)[1] = MAGIC;
+    g_hle_heap_total_bytes += n;
+    heap_live_add((int64_t)n);
     return p + HDR;
 }
 void hle_heap_free(void *u) {
     if (!u) return;
     if (!hle_heap_ok(u)) { fprintf(stderr, "[win32hle] free of a block this heap did not hand out: %p\n", u); return; }
+    heap_live_add(-(int64_t)hle_heap_size(u));
     ((uint32_t *)((uint8_t *)u - HDR))[1] = 0;
     free((uint8_t *)u - HDR);
 }
@@ -133,6 +148,8 @@ void *hle_heap_realloc(void *u, uint32_t n, int zero) {
     if (!p) { if (hle_on_alloc_fail) hle_on_alloc_fail("heap grow", n); return NULL; }
     ((uint32_t *)p)[0] = n;
     if (zero && n > old) memset(p + HDR + old, 0, n - old);
+    g_hle_heap_total_bytes += n > old ? n - old : 0;
+    heap_live_add((int64_t)n - (int64_t)old);
     return p + HDR;
 }
 
@@ -325,6 +342,8 @@ void *hle_heap_alloc(uint32_t n, int zero) {
     uint32_t *h = (uint32_t *)host(va);
     h[0] = n, h[1] = MAGIC, h[2] = c >= 0 ? (uint32_t)c : LARGE, h[3] = 0;
     if (zero) memset(h + 4, 0, n);
+    g_hle_heap_total_bytes += n;
+    heap_live_add((int64_t)n);
     return h + 4;
 }
 
@@ -337,6 +356,7 @@ void hle_heap_free(void *u) {
     if (!hle_heap_ok(u)) { fprintf(stderr, "[win32hle] free of a block this heap did not hand out: %p\n", u); return; }
     uint32_t *h = (uint32_t *)u - 4;
     uint32_t va = hle_va(h);
+    heap_live_add(-(int64_t)h[0]);
     h[1] = 0;
     pthread_mutex_lock(&g_mem_lock);
     if (h[2] == LARGE) vm_release_locked(va);
@@ -351,6 +371,8 @@ void *hle_heap_realloc(void *u, uint32_t n, int zero) {
     if (n <= capacity(h)) {                /* in place (a large block's capacity shrinks with it: harmless) */
         if (zero && n > old) memset((uint8_t *)u + old, 0, n - old);
         h[0] = n;
+        g_hle_heap_total_bytes += n > old ? n - old : 0;
+        heap_live_add((int64_t)n - (int64_t)old);
         return u;
     }
     void *p = hle_heap_alloc(n, zero);

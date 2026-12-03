@@ -78,18 +78,18 @@ int main(void) {
     /* sRGB write: D3DRS_SRGBWRITEENABLE makes the render pass target an sRGB
      * view, so a linear 0.5 clear is stored as an encoded (> 0x80) value. */
     call("IDirect3DDevice9::SetRenderState",3,(uint32_t[]){dev,7 /*ZENABLE*/,0});
-    call("IDirect3DDevice9::SetRenderState",3,(uint32_t[]){dev,4034 /*SRGBWRITEENABLE*/,0});
+    call("IDirect3DDevice9::SetRenderState",3,(uint32_t[]){dev,194 /*SRGBWRITEENABLE*/,0});
     call("IDirect3DDevice9::Clear",7,(uint32_t[]){dev,0,0,1,0xFF808080u,0,0});
     hle_d3d9_metal_read_pixels(0,0,W,H,pixels,W*4);
     uint32_t lin_write = pixels[16*W+16];
-    call("IDirect3DDevice9::SetRenderState",3,(uint32_t[]){dev,4034,1});
+    call("IDirect3DDevice9::SetRenderState",3,(uint32_t[]){dev,194,1});
     call("IDirect3DDevice9::Clear",7,(uint32_t[]){dev,0,0,1,0xFF808080u,0,0});
     hle_d3d9_metal_read_pixels(0,0,W,H,pixels,W*4);
     uint32_t srgb_write = pixels[16*W+16];
     printf("    write: linear=0x%08X srgb=0x%08X\n", lin_write, srgb_write);
     ok("linear write stores 0x80", (lin_write & 0xFFu) >= 0x7Eu && (lin_write & 0xFFu) <= 0x82u);
     ok("sRGB write encodes above 0x80", (srgb_write & 0xFFu) > 0x90u);
-    call("IDirect3DDevice9::SetRenderState",3,(uint32_t[]){dev,4034,0});
+    call("IDirect3DDevice9::SetRenderState",3,(uint32_t[]){dev,194,0});
 
     call("IDirect3DVertexBuffer9::Release",1,(uint32_t[]){*pvb});
     call("IDirect3DTexture9::Release",1,(uint32_t[]){tex});

@@ -26,6 +26,14 @@ int recomp_host_boot_permissive(const char *path);
  * entry returns; a real CRT exits through ExitProcess and never comes back. */
 uint32_t recomp_host_run(void);
 
+/* PCRECOMP_PARALLEL=1: guest threads run lifted code without the global
+ * machine lock. Graphics/audio shims (and the host audio callback) instead
+ * take one serial recursive queue. Both helpers are no-ops in the default
+ * serial mode, so existing hosts and tests are unchanged. */
+int  hle_parallel_mode(void);
+void hle_serial_lock(void);
+void hle_serial_unlock(void);
+
 /* The mapped image's entry VA (0 before boot), for a host that wants it. */
 uint32_t recomp_host_entry(void);
 

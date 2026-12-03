@@ -106,7 +106,7 @@ int main(void) {
      * At pixel (4,4): pos=(-0.75,0.75) -> clamp U=0, V=0.75 -> texel(0,1)=blue.
      * At pixel (28,4): pos=(0.75,0.75) -> texel(1,1)=yellow. */
     {
-        /* Eigener VB in der groesseren XYZN-Stride (VtxRHW ist nur 28 Byte). */
+        /* Own VB with the larger XYZN stride (VtxRHW is only 28 bytes). */
         uint32_t *pPosVB = (uint32_t *)hle_alloc(4);
         call("IDirect3DDevice9::CreateVertexBuffer", 7,
              (uint32_t[]){ dev, sizeof(VtxXYZN) * 4, 0, 0, D3DPOOL_MANAGED, A(pPosVB), 0 });
@@ -174,6 +174,9 @@ int main(void) {
         call("IDirect3DDevice9::SetTransform", 3, (uint32_t[]){ dev, 3, A(G_copy(&id, 64)) });
         call("IDirect3DDevice9::SetTexture", 3, (uint32_t[]){ dev, 0, tex2 });
         set_stage(dev, 0, 2, 2, 0, 2, 2, 0);
+        /* D3D9 default is WRAP; this check is about clamped texel V=1 */
+        call("IDirect3DDevice9::SetSamplerState", 4, (uint32_t[]){ dev, 0, 1, 3 });
+        call("IDirect3DDevice9::SetSamplerState", 4, (uint32_t[]){ dev, 0, 2, 3 });
         call("IDirect3DDevice9::SetTextureStageState", 4,
              (uint32_t[]){ dev, 0, 11, 0x10000u }); /* D3DTSS_TCI_CAMERASPACENORMAL */
         clear(dev, 0xFF000000u, 1, 1.0f);

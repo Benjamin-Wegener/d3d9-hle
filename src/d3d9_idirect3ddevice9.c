@@ -30,6 +30,13 @@ __attribute__((weak)) uint64_t hle_d3d9_metal_buffer_stats(uint64_t *copies) {
     if (copies) *copies = 0;
     return 0;
 }
+/* Mock-GPU selftests do not link d3d9_metal.m either: texture upload
+ * counters read as zero there. The real .m definition (d3d9_metal.m)
+ * overrides this weakly-linked fallback in game builds. */
+__attribute__((weak)) void hle_d3d9_metal_upload_stats(uint64_t *uploads, uint64_t *bytes) {
+    if (uploads) *uploads = 0;
+    if (bytes) *bytes = 0;
+}
 __attribute__((weak)) uint64_t hle_d3d9_metal_working_set_bytes(void) { return 0; }
 __attribute__((weak)) void hle_d3d9_metal_set_vertex_streams(void *const *bufs, const uint32_t *offsets, const uint32_t *strides) {
     (void)bufs; (void)offsets; (void)strides;
@@ -103,6 +110,67 @@ void d3d9_state_cache_reset(void) {
 #define D3DTS_PROJECTION      3u
 #define D3DTS_WORLD           256u
 
+/* Seed the public D3D9 default render states (d3d9types.h / MSDN Pixel and
+ * Vertex state tables). Device creation and Reset both call this after the
+ * zero-init so GetRenderState returns the documented defaults instead of 0. */
+void d3d9_seed_default_render_states(d3d9_device_ctx_t *ctx) {
+    if (!ctx) return;
+    uint32_t *rs = ctx->render_states;
+    /* Booleans */
+    rs[14u] = 1u;                                  /* D3DRS_ZWRITEENABLE */
+    rs[D3DRS_LASTPIXEL] = 1u;
+    rs[137u] = 1u;                                 /* D3DRS_LIGHTING */
+    rs[141u] = 1u;                                 /* D3DRS_COLORVERTEX */
+    rs[142u] = 1u;
+    /* Non-zero numeric defaults */
+    rs[37u] = 0x3f800000u;                         /* D3DRS_FOGEND = 1.0f */
+    rs[38u] = 0x3f800000u;                         /* D3DRS_FOGDENSITY = 1.0f */
+    /* Depth testing */
+    rs[23u] = 4u;                                  /* D3DRS_ZFUNC = D3DCMP_LESSEQUAL */
+    /* Blending */
+    rs[19u] = 2u;
+    rs[20u] = 1u;
+    rs[171u] = 1u;
+    rs[207u] = 2u;
+    rs[208u] = 1u;
+    rs[209u] = 1u;
+    /* Stencil */
+    rs[56u] = 8u;
+    rs[58u] = 0xFFFFFFFFu;
+    rs[59u] = 0xFFFFFFFFu;
+    rs[189u] = 8u;
+    /* Fill / shading */
+    rs[D3DRS_FILLMODE] = 3u;
+    rs[D3DRS_SHADEMODE] = 2u;
+    /* MSAA mask */
+    rs[D3DRS_MULTISAMPLEMASK] = 0xFFFFFFFFu;
+    /* Factor colors default to opaque white (public D3D9). */
+    /* Public D3D9 sampler defaults (MSDN D3DSAMPLERSTATETYPE /
+     * "Saving Pixel State With a StateBlock": ADDRESSU/V/W = WRAP,
+     * MAGFILTER = POINT, MINFILTER = POINT, MIPFILTER = NONE,
+     * MAXANISOTROPY = 1; MAXMIPLEVEL defaults to 0, MIPMAPLODBIAS to 0.
+     * (Die fruehere Annahme LINEAR war falsch.) */
+    for (int i = 0; i < MAX_SAMPLERS; i++) {
+        ctx->sampler_states[i][1] = 1u; /* D3DSAMP_ADDRESSU = D3DTADDRESS_WRAP */
+        ctx->sampler_states[i][2] = 1u; /* D3DSAMP_ADDRESSV = D3DTADDRESS_WRAP */
+        ctx->sampler_states[i][3] = 1u; /* D3DSAMP_ADDRESSW = D3DTADDRESS_WRAP */
+        ctx->sampler_states[i][5] = 1u; /* D3DSAMP_MAGFILTER = D3DTEXF_POINT */
+        ctx->sampler_states[i][6] = 1u; /* D3DSAMP_MINFILTER = D3DTEXF_POINT */
+        ctx->sampler_states[i][7] = 0u; /* D3DSAMP_MIPFILTER = D3DTEXF_NONE */
+        ctx->sampler_states[i][8] = 1u; /* D3DSAMP_MAXANISOTROPY = 1 */
+    }
+    rs[D3DRS_TEXTUREFACTOR] = 0xFFFFFFFFu;
+    rs[D3DRS_BLENDFACTOR] = 0xFFFFFFFFu;
+    /* Material sources */
+    rs[145u] = 1u;                                 /* D3DRS_DIFFUSEMATERIALSOURCE = D3DMCS_COLOR1 */
+    rs[146u] = 2u;
+    /* Clipping is enabled by default (public D3D9); the backend gates the
+     * CLIPPLANEENABLE mask with this flag in apply_render_state. */
+    rs[D3DRS_CLIPPING] = 1u;
+    /* Clear-color masks and cull mode remain set by the caller (0xF / CCW) */
+    hle_d3d9_metal_set_srgb_write((int)(rs[D3DRS_SRGBWRITEENABLE] != 0));
+}
+
 /* Push the device's render states into the GPU backend before a draw. Doing
  * it here also covers states restored by a state block or changed since the
  * last SetRenderState. */
@@ -111,6 +179,12 @@ static void apply_render_state(const d3d9_device_ctx_t *ctx) {
     const uint32_t *rs = ctx->render_states;
     if (hle_d3d9_gpu->set_blend_op)
         hle_d3d9_gpu->set_blend_op(rs[D3DRS_BLENDOP] ? rs[D3DRS_BLENDOP] : D3DBLENDOP_ADD);
+    /* D3DRS_SRGBWRITEENABLE and D3DRS_BLENDFACTOR live in render_states[] (no
+     * dedicated device field), so they have to be pushed here as well. This
+     * covers draws after a StateBlock::Apply, which bypasses the setters. */
+    hle_d3d9_metal_set_srgb_write((int)(rs[D3DRS_SRGBWRITEENABLE] != 0));
+    if (hle_d3d9_gpu->set_blend_color)
+        hle_d3d9_gpu->set_blend_color(rs[D3DRS_BLENDFACTOR]);
     hle_d3d9_gpu->set_render_state(
         rs[D3DRS_ALPHABLENDENABLE],
         rs[D3DRS_SRCBLEND] ? rs[D3DRS_SRCBLEND] : D3DBLEND_SRCALPHA,
@@ -138,7 +212,10 @@ static void apply_render_state(const d3d9_device_ctx_t *ctx) {
             rs[D3DRS_CCW_STENCILPASS] ? rs[D3DRS_CCW_STENCILPASS] : D3DSTENCILOP_KEEP);
     }
     if (hle_d3d9_gpu->set_clip_planes) {
-        uint32_t mask = rs[D3DRS_CLIPPLANEENABLE] & ((1u << D3D9_MAX_CLIP_PLANES) - 1u);
+        /* Public D3D9: D3DRS_CLIPPING=FALSE disables all user clip planes
+         * regardless of the CLIPPLANEENABLE mask. */
+        uint32_t mask = rs[D3DRS_CLIPPING]
+            ? (rs[D3DRS_CLIPPLANEENABLE] & ((1u << D3D9_MAX_CLIP_PLANES) - 1u)) : 0u;
         hle_d3d9_gpu->set_clip_planes((const float (*)[4])ctx->clip_planes, mask);
     }
 }
@@ -210,7 +287,7 @@ void d3d9_device_push_backend(const d3d9_device_ctx_t *ctx) {
      * and textures they are not per-stage in the Metal backend: one global
      * MTLSamplerState is used for all stages, and SetSamplerState ignores its
      * stage. A bulk loop over all stages would let the last stage (usually its
-     * untouched defaults) overwrite the sampler that the program last selected.
+     * untouched defaults) overwrite the sampler that the game last selected.
      * Leaving the global sampler untouched on StateBlock::Apply keeps the
      * original behaviour, which this optimisation must not change. */
 }
@@ -422,6 +499,10 @@ void dev9_CreateAdditionalSwapChain(void) {
         uint32_t h = pp.BackBufferHeight ? pp.BackBufferHeight : D3D9_DEFAULT_HEIGHT;
         uint32_t fmt = pp.BackBufferFormat ? pp.BackBufferFormat : D3DFMT_A8R8G8B8;
         sctx->backbuffer = create_surface_internal(ctx, w, h, fmt, D3DUSAGE_RENDERTARGET, D3DPOOL_DEFAULT);
+        if (sctx->backbuffer) {
+            d3d9_surface_ctx_t *bb = (d3d9_surface_ctx_t *)OBJ_CTX(sctx->backbuffer);
+            if (bb) bb->lockable = 1;
+        }
     }
     ctx->extra_swapchains[ctx->num_extra++] = sc;
     MEM32(ppSwap) = sc;
@@ -544,7 +625,7 @@ void dev9_Reset(void) {
         for (int ty = 0; ty < MAX_TSS; ty++)
             ctx->texture_stage_states[st][ty] = 0;
     for (int st = 0; st < MAX_TEXTURE_STAGES; st++)
-        ctx->texture_stage_states[st][32] = 0xFFFFFFFFu;
+        ctx->texture_stage_states[st][D3DTSS_CONSTANT_INTERNAL] = 0xFFFFFFFFu;
     /* Public D3D9 texture-stage argument defaults (D3DTEXTURESTAGESTATETYPE /
      * "Saving pixel states with a state block"): COLORARG1 and ALPHAARG1 are
      * D3DTA_TEXTURE, every other argument is D3DTA_CURRENT.  COLOROP/ALPHAOP
@@ -557,9 +638,9 @@ void dev9_Reset(void) {
         ctx->texture_stage_states[st][D3DTSS_ALPHAARG1] = D3D9_TA_TEXTURE; /* 5 */
         ctx->texture_stage_states[st][D3DTSS_COLORARG2] = D3D9_TA_CURRENT; /* 3 */
         ctx->texture_stage_states[st][D3DTSS_ALPHAARG2] = D3D9_TA_CURRENT; /* 6 */
-        ctx->texture_stage_states[st][26] = D3D9_TA_CURRENT; /* COLORARG0 */
-        ctx->texture_stage_states[st][27] = D3D9_TA_CURRENT; /* ALPHAARG0 */
-        ctx->texture_stage_states[st][28] = D3D9_TA_CURRENT; /* RESULTARG */
+        ctx->texture_stage_states[st][D3DTSS_COLORARG0_INTERNAL] = D3D9_TA_CURRENT;
+        ctx->texture_stage_states[st][D3DTSS_ALPHAARG0_INTERNAL] = D3D9_TA_CURRENT;
+        ctx->texture_stage_states[st][D3DTSS_RESULTARG_INTERNAL] = D3D9_TA_CURRENT;
     }
     for (int t = 0; t < 512; t++) {
         for (int i = 0; i < 4; i++)
@@ -568,12 +649,14 @@ void dev9_Reset(void) {
     }
     /* ... and all render states to their defaults (D3DRS_DEFAULT). */
     memset(ctx->render_states, 0, sizeof(ctx->render_states));
-    /* Re-apply the public non-zero defaults (same as CreateDevice). */
+    d3d9_seed_default_render_states(ctx);
+    /* Re-apply the remaining public non-zero defaults (same as CreateDevice). */
     ctx->render_states[D3DRS_COLORWRITEENABLE] = 0xFu;
     ctx->render_states[D3DRS_COLORWRITEENABLE1] = 0xFu;
     ctx->render_states[D3DRS_COLORWRITEENABLE2] = 0xFu;
     ctx->render_states[D3DRS_COLORWRITEENABLE3] = 0xFu;
     ctx->render_states[D3DRS_CULLMODE] = 3u /* D3DCULL_CCW */;
+    hle_d3d9_metal_set_srgb_write((int)(ctx->render_states[D3DRS_SRGBWRITEENABLE] != 0));
     if (ctx->dynamic_ib && hle_d3d9_gpu && hle_d3d9_gpu->destroy_buffer) {
         hle_d3d9_gpu->destroy_buffer(ctx->dynamic_ib);
         ctx->dynamic_ib = NULL;
@@ -659,10 +742,206 @@ void dev9_Reset(void) {
 }
 
 
+/* ---- Frame trace (HLE_FRAMETRACE=1) --------------------------------------
+ * Logs every rendering call of one whole frame, every 600th frame: render targets, textures, clears, copies,
+ * shaders, state and draws, with what each texture/surface really is. */
+static int g_ft_on = -1, g_ft_active;
+static unsigned g_ft_frame, g_ft_done, g_ft_lines;
+static uint32_t g_ft_pending_rt;          /* surface drawn into since the last dump */
+static unsigned g_ft_seq, g_ft_draws_in_pass;
+#define FT_TEX_MAX 256
+static uint32_t ft_tex_seen[FT_TEX_MAX];
+static unsigned ft_tex_n;
+static void ft_flush_pass(void);
+static int ft_enabled(void) {
+    if (g_ft_on < 0) { const char *e = getenv("HLE_FRAMETRACE"); g_ft_on = e && *e == '1'; }
+    return g_ft_on;
+}
+void hle_d3d9_ft_frame_end(void) {
+    if (!ft_enabled()) return;
+    if (g_ft_active) { ft_flush_pass(); fprintf(stderr, "[ft] ===== end of traced frame %u =====\n", g_ft_frame); g_ft_active = 0; g_ft_done++; }
+    g_ft_frame++;
+    /* Touching ~/Library/Caches/pcrecomp/frametrace.now traces the next
+     * frame at once (the file is removed), besides every 600th frame. */
+    static char trig[512];
+    if (!trig[0]) { const char *h = getenv("HOME"); snprintf(trig, sizeof trig, "%s/Library/Caches/pcrecomp/frametrace.now", h ? h : "/tmp"); }
+    int now = access(trig, F_OK) == 0;
+    if (now) unlink(trig);
+    if (now || (g_ft_frame >= 600 && g_ft_frame % 600 == 0)) {
+        g_ft_active = 1; g_ft_lines = 0; g_ft_seq = 0; g_ft_pending_rt = 0; g_ft_draws_in_pass = 0;
+        ft_tex_n = 0;
+        fprintf(stderr, "[ft] ===== begin traced frame %u =====\n", g_ft_frame);
+    }
+}
+#define FT(...) do { if (g_ft_active && g_ft_lines++ < 60000) fprintf(stderr, "[ft] " __VA_ARGS__); } while (0)
+/* In a traced frame, the render target's pixels after each pass are saved as
+ * PPM files in ~/Library/Caches/pcrecomp/ftdump/, so the pass that turns the
+ * picture black can be seen. Small quads are the post-processing passes. */
+static void ft_dump(const char *tag, uint32_t surf) {
+    if (!g_ft_active || !surf || g_ft_seq >= 150) return;
+    d3d9_surface_ctx_t *c = (d3d9_surface_ctx_t *)OBJ_CTX(surf);
+    if (!c || !c->gpu_rt || !hle_d3d9_gpu || !hle_d3d9_gpu->read_render_target) return;
+    uint32_t w = c->desc.Width, h = c->desc.Height;
+    if (!w || !h || w > 4096 || h > 4096 || (c->desc.Format != 21 && c->desc.Format != 22)) return;
+    uint8_t *px = (uint8_t *)malloc((size_t)w * h * 4u);
+    if (!px) return;
+    if (hle_d3d9_gpu->read_render_target(c->gpu_rt, 0, 0, w, h, px, w * 4u) == 0) {
+        uint64_t sum = 0, nz = 0, asum = 0;
+        for (size_t i = 0; i < (size_t)w * h; i++) {
+            const uint8_t *q = px + 4 * i;
+            sum += q[0] + q[1] + q[2]; asum += q[3];
+            if (q[0] > 8 || q[1] > 8 || q[2] > 8) nz++;
+        }
+        char fn[600];
+        const char *home = getenv("HOME");
+        snprintf(fn, sizeof fn, "%s/Library/Caches/pcrecomp/ftdump", home ? home : "/tmp");
+        mkdir(fn, 0755);
+        snprintf(fn, sizeof fn, "%s/Library/Caches/pcrecomp/ftdump/f%06u_%03u_%s_%ux%u.ppm", home ? home : "/tmp",
+                 g_ft_frame, g_ft_seq, tag, w, h);
+        FILE *f = fopen(fn, "wb");
+        if (f) {
+            fprintf(f, "P6\n%u %u\n255\n", w, h);
+            for (size_t i = 0; i < (size_t)w * h; i++) { uint8_t o[3] = { px[4*i+2], px[4*i+1], px[4*i] }; fwrite(o, 1, 3, f); }
+            fclose(f);
+        }
+        FT("DUMP %03u %s surf 0x%x %ux%u: %.1f%% not black, mean rgb %.1f, mean alpha %.1f\n", g_ft_seq, tag, surf, w, h,
+           100.0 * (double)nz / ((double)w * h), (double)sum / (3.0 * w * h), (double)asum / ((double)w * h));
+        g_ft_seq++;
+    }
+    free(px);
+}
+static void ft_flush_pass(void) {
+    if (g_ft_pending_rt) { char tag[24]; snprintf(tag, sizeof tag, "pass%u", g_ft_draws_in_pass); ft_dump(tag, g_ft_pending_rt); }
+    g_ft_pending_rt = 0; g_ft_draws_in_pass = 0;
+}
+/* Before a draw: after every single quad, and when the target changes. */
+static void ft_before_draw(uint32_t surf, int is_quad) {
+    if (!g_ft_active) return;
+    if (g_ft_pending_rt && (is_quad || g_ft_pending_rt != surf)) ft_flush_pass();
+    g_ft_pending_rt = surf; g_ft_draws_in_pass++;
+}
+static const char *ft_obj(uint32_t o, char *buf, size_t n);
+
+/* Which sampler registers a translated pixel shader actually declares. The
+ * translator spells every declaration as "[[texture(N)]]" in the MSL it keeps
+ * on the shader context, so the mask can be read without touching d3d9_shader.c. */
+static uint32_t ft_ps_sampler_mask(const d3d9_device_ctx_t *ctx) {
+    if (!ctx || !ctx->pixel_shader) return 0;
+    d3d9_shader_ctx_t *ps = (d3d9_shader_ctx_t *)OBJ_CTX(ctx->pixel_shader);
+    if (!ps || !ps->msl) return 0;
+    uint32_t mask = 0;
+    const char *s = ps->msl;
+    while ((s = strstr(s, "[[texture(")) != NULL) {
+        s += 10;
+        unsigned long n = strtoul(s, NULL, 10);
+        if (n < 16) mask |= 1u << n;
+    }
+    return mask;
+}
+/* Log what the draw really sees: declared samplers and every guest stage's
+ * texture. A sampler reading a stage the guest never set can then be told
+ * apart from a wrong texture on a stage that was set. */
+static void ft_draw_state(const d3d9_device_ctx_t *ctx) {
+    if (!g_ft_active || !ctx) return;
+    char b[256];
+    FT("DRAWSTATE ps 0x%x samp 0x%04x\n", ctx->pixel_shader, ft_ps_sampler_mask(ctx));
+    d3d9_vb_ctx_t *vbc = ctx->streams[0].vb ? (d3d9_vb_ctx_t *)OBJ_CTX(ctx->streams[0].vb) : NULL;
+    d3d9_ib_ctx_t *ibc = ctx->indices ? (d3d9_ib_ctx_t *)OBJ_CTX(ctx->indices) : NULL;
+    FT("  VB0 vb=0x%x off=%u stride=%u size=%u decl=0x%x FVF=0x%x IB=0x%x fmt=%u size=%u\n",
+       ctx->streams[0].vb, ctx->streams[0].offset, ctx->streams[0].stride,
+       vbc ? vbc->desc.Size : 0, ctx->vertex_decl, ctx->fvf,
+       ctx->indices, ibc ? ibc->desc.Format : 0, ibc ? ibc->desc.Size : 0);
+    for (unsigned i = 0; i < 16; i++) {
+        if (!ctx->textures[i]) continue;
+        FT("  stage %u = %s\n", i, ft_obj(ctx->textures[i], b, sizeof b));
+    }
+}
+
+/* Dump level 0 of a guest texture once per traced frame, decoded with the
+ * documented D3D9 format rules, so a blotchy pattern in a pass image can be
+ * traced back to the texture that supplies it. */
+static void ft_dump_texture(uint32_t tex) {
+    if (!g_ft_active || !tex || ft_tex_n >= FT_TEX_MAX) return;
+    /* Only 2D textures share d3d9_texture_ctx_t; cube/volume objects do not. */
+    const char *cls = hle_name(MEM32(MEM32(tex)));
+    if (!cls || strncmp(cls, "IDirect3DTexture9", 17)) return;
+    for (unsigned i = 0; i < ft_tex_n; i++) if (ft_tex_seen[i] == tex) return;
+    ft_tex_seen[ft_tex_n++] = tex;
+    d3d9_texture_ctx_t *t = (d3d9_texture_ctx_t *)OBJ_CTX(tex);
+    if (!t || !t->surfaces || !t->width || !t->height || t->width > 1024 || t->height > 1024) return;
+    d3d9_surface_ctx_t *s = (d3d9_surface_ctx_t *)OBJ_CTX(t->surfaces[0]);
+    if (!s || !s->pixels) return;
+    uint32_t w = t->width, h = t->height;
+    uint8_t *bgra = (uint8_t *)malloc((size_t)w * h * 4u);
+    if (!bgra) return;
+    if (d3d9_format_to_bgra8(t->format, s->pixels, s->pitch, w, h, bgra, w * 4u) == 0) {
+        const char *home = getenv("HOME");
+        char fn[600];
+        snprintf(fn, sizeof fn, "%s/Library/Caches/pcrecomp/ftdump", home ? home : "/tmp");
+        mkdir(fn, 0755);
+        snprintf(fn, sizeof fn, "%s/Library/Caches/pcrecomp/ftdump/f%06u_tex%08x_%ux%u.ppm",
+                 home ? home : "/tmp", g_ft_frame, tex, w, h);
+        FILE *f = fopen(fn, "wb");
+        if (f) {
+            fprintf(f, "P6\n%u %u\n255\n", w, h);
+            for (size_t i = 0; i < (size_t)w * h; i++) {
+                uint8_t o[3] = { bgra[4*i+2], bgra[4*i+1], bgra[4*i] };
+                fwrite(o, 1, 3, f);
+            }
+            fclose(f);
+            FT("TEXDUMP tex 0x%x fmt %u %ux%u\n", tex, t->format, w, h);
+        }
+    }
+    free(bgra);
+}
+static const char *ft_obj(uint32_t o, char *buf, size_t n) {
+    if (!o) { snprintf(buf, n, "NULL"); return buf; }
+    const char *cls = hle_name(MEM32(MEM32(o)));
+    if (!cls) cls = "?";
+    if (!strncmp(cls, "IDirect3DTexture9", 17)) {
+        d3d9_texture_ctx_t *t = (d3d9_texture_ctx_t *)OBJ_CTX(o);
+        snprintf(buf, n, "tex 0x%x %ux%u fmt %u usage 0x%x lv %u gpu %p", o, t ? t->width : 0, t ? t->height : 0,
+                 t ? t->format : 0, t ? t->usage : 0, t ? t->levels : 0, t ? t->gpu_tex : NULL);
+    } else if (!strncmp(cls, "IDirect3DSurface9", 17)) {
+        d3d9_surface_ctx_t *c = (d3d9_surface_ctx_t *)OBJ_CTX(o);
+        snprintf(buf, n, "surf 0x%x %ux%u fmt %u usage 0x%x gpu_rt %p parent_gpu %p lv %u", o,
+                 c ? c->desc.Width : 0, c ? c->desc.Height : 0, c ? c->desc.Format : 0, c ? c->desc.Usage : 0,
+                 c ? c->gpu_rt : NULL, (c && c->parent_tex) ? ((d3d9_texture_ctx_t *)c->parent_tex)->gpu_tex : NULL,
+                 c ? c->level : 0);
+    } else {
+        const char *q = strstr(cls, "::");
+        snprintf(buf, n, "%.*s 0x%x", q ? (int)(q - cls) : 24, cls, o);
+    }
+    return buf;
+}
 
 void hle_wake_message_loop(void);   /* user32.c */
 void dev9_Present(void) {
-    hle_wake_message_loop();   /* a presented frame wakes the host message loop */
+    hle_wake_message_loop();   /* user32.c: the game renders when its message loop runs */
+    {
+        static struct timespec last;
+        struct timespec now;
+        clock_gettime(CLOCK_MONOTONIC, &now);
+        if (last.tv_sec) {
+            double ms = (now.tv_sec - last.tv_sec) * 1000.0 + (now.tv_nsec - last.tv_nsec) / 1e6;
+            uint64_t copies = 0;
+            uint64_t bytes = hle_d3d9_metal_buffer_stats(&copies);
+            uint64_t tu = 0, tb = 0;
+            hle_d3d9_metal_upload_stats(&tu, &tb);
+            if (getenv("HLE_PERF_SPLIT") && getenv("HLE_PERF_SPLIT")[0] == '1')
+                fprintf(stderr, "[perf] frame ms %.2f (%.1f fps), buffer copies %llu bytes %llu tex %llu/%llu\n",
+                   ms, ms > 0 ? 1000.0 / ms : 0.0,
+                   (unsigned long long)copies, (unsigned long long)bytes,
+                   (unsigned long long)tu, (unsigned long long)tb);
+            else
+                fprintf(stderr, "[perf] frame ms %.2f (%.1f fps), buffer copies %llu bytes %llu\n",
+                   ms, ms > 0 ? 1000.0 / ms : 0.0,
+                   (unsigned long long)copies, (unsigned long long)bytes);
+        }
+        last = now;
+    }
+    FT("Present\n");
+    hle_d3d9_ft_frame_end();
     /* (this, pSrcRect, pDstRect, hDestWindowOverride, pDirtyRegion)
      * Public D3D9: pSrcRect/pDstRect are RECT {left,top,right,bottom}; NULL
      * means the whole backbuffer / the whole client area. */
@@ -699,6 +978,8 @@ void dev9_GetBackBuffer(void) {
     /* (this, iSwapChain, iBackBuffer, Type, ppBackBuffer) */
     uint32_t self = A32(0);
     uint32_t iSwap = A32(1);
+    uint32_t iBack = A32(2);
+    uint32_t type = A32(3);
     uint32_t ppBack = A32(4);
     if (!ppBack) FAIL_RET(D3DERR_INVALIDCALL, 5);
     d3d9_device_ctx_t *ctx = (d3d9_device_ctx_t *)OBJ_CTX(self);
@@ -711,6 +992,17 @@ void dev9_GetBackBuffer(void) {
     uint32_t sc = get_swapchain_ptr(ctx, iSwap);
     ensure_swapchain_defaults(ctx, sc);
     d3d9_swapchain_ctx_t *sctx = sc ? (d3d9_swapchain_ctx_t *)OBJ_CTX(sc) : NULL;
+    /* Public D3D9: iBackBuffer must index a back buffer of this swap chain
+     * (0 .. BackBufferCount-1) and Type must be D3DBACKBUFFER_TYPE_MONO for a
+     * non-stereo chain. The HLE only provides a single mono back buffer. */
+    const D3DPRESENT_PARAMETERS *pp = (sctx && sctx->pp.BackBufferWidth) ? &sctx->pp : &ctx->pp;
+    uint32_t count = pp->BackBufferCount ? pp->BackBufferCount : 1u;
+    if (iBack >= count || type != D3DBACKBUFFER_TYPE_MONO) {
+        MEM32(ppBack) = 0;
+        fprintf(stderr, "[d3d9] GetBackBuffer: unsupported iBackBuffer=%u (count %u) / Type=%u\n",
+                iBack, count, type);
+        FAIL_RET(D3DERR_INVALIDCALL, 5);
+    }
     uint32_t bb = (sctx && sctx->backbuffer) ? sctx->backbuffer
                 : (iSwap == 0 ? ctx->render_target : 0);
     MEM32(ppBack) = bb;
@@ -817,6 +1109,7 @@ void dev9_CreateIndexBuffer(void);
 void dev9_CreateRenderTarget(void);
 void dev9_CreateDepthStencilSurface(void);
 void dev9_UpdateSurface(void) {
+    { char b1[256], b2[256]; FT("UpdateSurface %s -> %s\n", ft_obj(A32(1), b1, sizeof b1), ft_obj(A32(3), b2, sizeof b2)); }
     /* (this, pSourceSurface, pSourceRect, pDestinationSurface, pDestPoint) */
     uint32_t self = A32(0);
     uint32_t pSrc = A32(1);
@@ -834,8 +1127,12 @@ void dev9_UpdateSurface(void) {
         fprintf(stderr, "[d3d9] IDirect3DDevice9::UpdateSurface: invalid surface context\n");
         FAIL_RET(D3DERR_INVALIDCALL, 5);
     }
-    if (sc->desc.Pool != D3DPOOL_SYSTEMMEM || dc->desc.Pool != D3DPOOL_DEFAULT) {
-        fprintf(stderr, "[d3d9] IDirect3DDevice9::UpdateSurface: invalid pool (src %u must be SYSTEMMEM 2, dst %u must be DEFAULT 0)\n",
+    /* Public D3D9: source must be SYSTEMMEM; destination may be DEFAULT,
+     * MANAGED or SCRATCH (a system-memory copy). */
+    if (sc->desc.Pool != D3DPOOL_SYSTEMMEM ||
+        (dc->desc.Pool != D3DPOOL_DEFAULT && dc->desc.Pool != D3DPOOL_MANAGED &&
+         dc->desc.Pool != D3DPOOL_SCRATCH)) {
+        fprintf(stderr, "[d3d9] IDirect3DDevice9::UpdateSurface: invalid pool (src %u must be SYSTEMMEM 2, dst %u must be DEFAULT/MANAGED/SCRATCH)\n",
                 sc->desc.Pool, dc->desc.Pool);
         FAIL_RET(D3DERR_INVALIDCALL, 5);
     }
@@ -952,6 +1249,25 @@ static void update_copy_rows(d3d9_surface_ctx_t *s, d3d9_surface_ctx_t *d) {
     }
 }
 
+/* Partial copy for a dirty rect (Left,Top,Right,Bottom, exclusive).
+ * Only for uncompressed formats; BC formats fall back to full copy. */
+static void update_copy_rect(d3d9_surface_ctx_t *s, d3d9_surface_ctx_t *d,
+                             int32_t l, int32_t t, int32_t r, int32_t b,
+                             uint32_t bpp) {
+    if (!s->pixels || !d->pixels || !bpp) return;
+    if (l < 0) l = 0; if (t < 0) t = 0;
+    if (r > (int32_t)s->desc.Width) r = s->desc.Width;
+    if (b > (int32_t)s->desc.Height) b = s->desc.Height;
+    if (r > (int32_t)d->desc.Width) r = d->desc.Width;
+    if (b > (int32_t)d->desc.Height) b = d->desc.Height;
+    if (r <= l || b <= t) return;
+    uint32_t row_bytes = (uint32_t)(r - l) * bpp;
+    for (int32_t y = t; y < b; y++) {
+        memcpy(d->pixels + y * d->pitch + l * bpp,
+               s->pixels + y * s->pitch + l * bpp, row_bytes);
+    }
+}
+
 static void update_upload_surface(void *gpu_tex, uint32_t fmt, int face,
                                   int level, d3d9_surface_ctx_t *d) {
     if (!gpu_tex || !d->pixels || !hle_d3d9_gpu || !hle_d3d9_gpu->upload_texture) return;
@@ -970,6 +1286,7 @@ static void update_upload_surface(void *gpu_tex, uint32_t fmt, int face,
 }
 
 void dev9_UpdateTexture(void) {
+    { char b1[256], b2[256]; FT("UpdateTexture %s -> %s\n", ft_obj(A32(1), b1, sizeof b1), ft_obj(A32(2), b2, sizeof b2)); }
     /* (this, pSourceTexture, pDestTexture) */
     uint32_t self = A32(0);
     uint32_t pSrc = A32(1);
@@ -987,6 +1304,8 @@ void dev9_UpdateTexture(void) {
         d3d9_texture_ctx_t *dst_ctx = (d3d9_texture_ctx_t *)OBJ_CTX(pDst);
         if (!src_ctx || !dst_ctx || src_ctx->format != dst_ctx->format) FAIL_RET(D3DERR_INVALIDCALL, 3);
         uint32_t copy_levels = src_ctx->levels < dst_ctx->levels ? src_ctx->levels : dst_ctx->levels;
+        uint32_t bpp = format_bpp(src_ctx->format);
+        int is_bc = update_is_bc(src_ctx->format);
         for (uint32_t i = 0; i < copy_levels; i++) {
             uint32_t a = src_ctx->surfaces ? src_ctx->surfaces[i] : 0;
             uint32_t b = dst_ctx->surfaces ? dst_ctx->surfaces[i] : 0;
@@ -994,9 +1313,20 @@ void dev9_UpdateTexture(void) {
             d3d9_surface_ctx_t *sc = (d3d9_surface_ctx_t *)OBJ_CTX(a);
             d3d9_surface_ctx_t *dc = (d3d9_surface_ctx_t *)OBJ_CTX(b);
             if (!sc || !dc) continue;
-            update_copy_rows(sc, dc);
+            /* Dirty-region copy for level 0: only the unioned AddDirtyRect
+             * area is transferred (uncompressed formats). Other levels and
+             * BC formats copy fully, which is still correct. */
+            if (i == 0 && src_ctx->has_dirty[0] && !is_bc) {
+                update_copy_rect(sc, dc,
+                                 src_ctx->dirty_rect[0][0], src_ctx->dirty_rect[0][1],
+                                 src_ctx->dirty_rect[0][2], src_ctx->dirty_rect[0][3], bpp);
+            } else {
+                update_copy_rows(sc, dc);
+            }
             update_upload_surface(dst_ctx->gpu_tex, dst_ctx->format, 0, (int)i, dc);
         }
+        /* Dirty regions are consumed by UpdateTexture. */
+        for (uint32_t i = 0; i < 16; i++) src_ctx->has_dirty[i] = 0;
         RET(D3D_OK, 3);
     }
 
@@ -1054,6 +1384,7 @@ void dev9_UpdateTexture(void) {
 }
 
 void dev9_GetRenderTargetData(void) {
+    { char b1[256], b2[256]; FT("GetRenderTargetData %s -> %s\n", ft_obj(A32(1), b1, sizeof b1), ft_obj(A32(2), b2, sizeof b2)); }
     /* (this, pRenderTarget, pDestSurface) */
     uint32_t self = A32(0);
     uint32_t pRT = A32(1);
@@ -1065,6 +1396,15 @@ void dev9_GetRenderTargetData(void) {
     d3d9_surface_ctx_t *rt_ctx = (d3d9_surface_ctx_t *)OBJ_CTX(pRT);
     d3d9_surface_ctx_t *dst_ctx = (d3d9_surface_ctx_t *)OBJ_CTX(pDest);
     if (!rt_ctx || !dst_ctx) {
+        FAIL_RET(D3DERR_INVALIDCALL, 3);
+    }
+    /* Public D3D9: the destination must be a SYSTEMMEM surface, the source
+     * must be a render-target surface. */
+    if (dst_ctx->desc.Pool != D3DPOOL_SYSTEMMEM) {
+        FAIL_RET(D3DERR_INVALIDCALL, 3);
+    }
+    if (!(rt_ctx->desc.Usage & D3DUSAGE_RENDERTARGET) && !rt_ctx->gpu_rt) {
+        fprintf(stderr, "[d3d9] GetRenderTargetData: source is not a render target\n");
         FAIL_RET(D3DERR_INVALIDCALL, 3);
     }
     if (rt_ctx->desc.Width != dst_ctx->desc.Width ||
@@ -1153,6 +1493,9 @@ static uint8_t stretch_lerp8(uint8_t a, uint8_t b, uint32_t wb) {
 }
 
 void dev9_StretchRect(void) {
+    ft_flush_pass();
+    ft_dump("stretchsrc", A32(1));
+    { char b1[256], b2[256]; FT("StretchRect %s rect 0x%x -> %s rect 0x%x filter %u\n", ft_obj(A32(1), b1, sizeof b1), A32(2), ft_obj(A32(3), b2, sizeof b2), A32(4), A32(5)); }
     /* (this, pSourceSurface, pSourceRect, pDestSurface, pDestRect, Filter) */
     uint32_t self = A32(0);
     uint32_t pSrc = A32(1);
@@ -1174,6 +1517,13 @@ void dev9_StretchRect(void) {
         FAIL_RET(D3DERR_INVALIDCALL, 6);
     }
     if (sc->desc.Format != dc->desc.Format) {
+        FAIL_RET(D3DERR_INVALIDCALL, 6);
+    }
+    /* Public D3D9: linear filtering is undefined for block-compressed
+     * formats, even for a 1:1 copy. Reject it before the fast path. */
+    if (filter == D3DTEXF_LINEAR && update_is_bc(sc->desc.Format)) {
+        fprintf(stderr, "[d3d9] StretchRect: D3DTEXF_LINEAR unsupported for BC format %u\n",
+                sc->desc.Format);
         FAIL_RET(D3DERR_INVALIDCALL, 6);
     }
 
@@ -1221,12 +1571,13 @@ void dev9_StretchRect(void) {
         } else if (filter == D3DTEXF_LINEAR) {
             /* Bilinear stretch. A8R8G8B8/X8R8G8B8 store four independent
              * 8-bit channels, so interpolating the bytes is interpolating the
-             * colour components. Other formats cannot be blended bytewise. */
+             * colour components. Other formats cannot be blended bytewise;
+             * block-compressed formats reject LINEAR with INVALIDCALL. */
             if (bpp != 4 || (sc->desc.Format != D3DFMT_A8R8G8B8 &&
                              sc->desc.Format != D3DFMT_X8R8G8B8)) {
                 fprintf(stderr, "[d3d9] StretchRect: D3DTEXF_LINEAR unsupported for format %u\n",
                         sc->desc.Format);
-                FAIL_RET(D3DERR_NOTAVAILABLE, 6);
+                FAIL_RET(D3DERR_INVALIDCALL, 6);
             }
             for (uint32_t y = 0; y < dh; y++) {
                 int32_t v = stretch_sample_pos(y, sh, dh);
@@ -1319,6 +1670,13 @@ void dev9_ColorFill(void) {
 
     uint32_t fill_w = x2 - x1;
     uint32_t fill_h = y2 - y1;
+    /* Public D3D9: ColorFill on block-compressed surfaces has no defined
+     * solid-colour encoding. Reject honestly instead of writing garbage. */
+    if (update_is_bc(sc->desc.Format)) {
+        fprintf(stderr, "[d3d9] IDirect3DDevice9::ColorFill: BC format %u not supported\n",
+                sc->desc.Format);
+        FAIL_RET(D3DERR_INVALIDCALL, 4);
+    }
     uint32_t bpp = format_bpp(sc->desc.Format);
 
     /* If surface has a GPU render target, sync GPU pixels to CPU sc->pixels first */
@@ -1394,6 +1752,8 @@ void dev9_ColorFill(void) {
 void dev9_CreateOffscreenPlainSurface(void);
 
 void dev9_SetRenderTarget(void) {
+    ft_flush_pass();
+    { char b[256]; FT("SetRenderTarget %u %s\n", A32(1), ft_obj(A32(2), b, sizeof b)); }
     uint32_t self = A32(0);
     uint32_t index = A32(1);
     uint32_t pSurface = A32(2);
@@ -1455,6 +1815,7 @@ void dev9_GetRenderTarget(void) {
 }
 
 void dev9_SetDepthStencilSurface(void) {
+    { char b[256]; FT("SetDepthStencilSurface %s\n", ft_obj(A32(1), b, sizeof b)); }
     uint32_t self = A32(0);
     uint32_t pSurface = A32(1);
     d3d9_device_ctx_t *ctx = (d3d9_device_ctx_t *)OBJ_CTX(self);
@@ -1483,6 +1844,7 @@ void dev9_GetDepthStencilSurface(void) {
 }
 
 void dev9_BeginScene(void) {
+    FT("BeginScene\n");
     uint32_t self = A32(0);
     d3d9_device_ctx_t *ctx = (d3d9_device_ctx_t *)OBJ_CTX(self);
     ctx->in_scene = 1;
@@ -1493,6 +1855,7 @@ void dev9_BeginScene(void) {
 }
 
 void dev9_EndScene(void) {
+    FT("EndScene\n");
     uint32_t self = A32(0);
     d3d9_device_ctx_t *ctx = (d3d9_device_ctx_t *)OBJ_CTX(self);
     ctx->in_scene = 0;
@@ -1503,6 +1866,7 @@ void dev9_EndScene(void) {
 }
 
 void dev9_Clear(void) {
+    FT("Clear count %u rects 0x%x flags 0x%x color 0x%08x z %f stencil %u\n", A32(1), A32(2), A32(3), A32(4), *(float *)&(uint32_t){A32(5)}, A32(6));
     /* (this, Count, pRects, Flags, Color, Z, Stencil) */
     uint32_t flags = A32(3);
     uint32_t color = A32(4);
@@ -1593,6 +1957,7 @@ static void d3d9_render_target_size(d3d9_device_ctx_t *ctx, uint32_t *w, uint32_
 }
 
 void dev9_SetViewport(void) {
+    if (A32(1)) { uint32_t *v = (uint32_t *)hle_ptr(A32(1)); FT("SetViewport %u,%u %ux%u z %f..%f\n", v[0], v[1], v[2], v[3], *(float *)&v[4], *(float *)&v[5]); }
     uint32_t self = A32(0);
     uint32_t pVp = A32(1);
     if (!pVp) FAIL_RET(D3DERR_INVALIDCALL, 2);
@@ -1733,6 +2098,18 @@ static int dev9_rs_valid(uint32_t state, uint32_t value) {
         case D3DRS_COLORWRITEENABLE: case D3DRS_COLORWRITEENABLE1:
         case D3DRS_COLORWRITEENABLE2: case D3DRS_COLORWRITEENABLE3:
             return (value & ~0xFu) == 0;
+        case D3DRS_CULLMODE:
+            /* Public D3D9: D3DCULL_NONE=1, D3DCULL_CW=2, D3DCULL_CCW=3. */
+            return value >= 1 && value <= 3;
+        case D3DRS_FILLMODE:
+            /* Public D3D9: D3DFILL_POINT=1, D3DFILL_WIREFRAME=2, D3DFILL_SOLID=3. */
+            return value >= 1 && value <= 3;
+        case D3DRS_SHADEMODE:
+            /* Public D3D9: D3DSHADE_FLAT=1, D3DSHADE_GOURAUD=2, D3DSHADE_PHONG=3. */
+            return value >= 1 && value <= 3;
+        case D3DRS_ZENABLE:
+            /* Public D3D9: D3DZB_FALSE=0, D3DZB_TRUE=1, D3DZB_USEW=2. */
+            return value <= 2;
         default:
             return 1;
     }
@@ -1783,10 +2160,23 @@ static int dev9_draw_blocked(const d3d9_device_ctx_t *ctx) {
         fprintf(stderr, "[d3d9] draw: D3DRS_BLENDOPALPHA is not supported by the Metal backend\n");
         return 1;
     }
+    if (ctx->render_states[D3DRS_ALPHABLENDENABLE]) {
+        /* D3DBLEND_BOTHSRCALPHA/BOTHINVSRCALPHA are obsolete legacy modes with
+         * no Metal equivalent (unlike BLENDFACTOR/INVBLENDFACTOR and
+         * SRCALPHASAT, which the backend maps in blend_factor()). */
+        uint32_t sb = ctx->render_states[D3DRS_SRCBLEND];
+        uint32_t db = ctx->render_states[D3DRS_DESTBLEND];
+        if (sb == D3DBLEND_BOTHSRCALPHA || sb == D3DBLEND_BOTHINVSRCALPHA ||
+            db == D3DBLEND_BOTHSRCALPHA || db == D3DBLEND_BOTHINVSRCALPHA) {
+            fprintf(stderr, "[d3d9] draw: obsolete D3DBLEND mode %u/%u is not supported by the Metal backend\n", sb, db);
+            return 1;
+        }
+    }
     return 0;
 }
 
 void dev9_SetRenderState(void) {
+    FT("SetRenderState %u = 0x%x\n", A32(1), A32(2));
     uint32_t self = A32(0);
     uint32_t state = A32(1);
     uint32_t val = A32(2);
@@ -1799,17 +2189,15 @@ void dev9_SetRenderState(void) {
         FAIL_RET(D3DERR_INVALIDCALL, 3);
     }
     d3d9_device_ctx_t *ctx = (d3d9_device_ctx_t *)OBJ_CTX(self);
+    /* Public D3DRENDERSTATETYPE ends at D3DRS_BLENDOPALPHA (209); higher
+     * states are invalid (MSDN: SetRenderState returns D3DERR_INVALIDCALL). */
+    if (state >= MAX_RENDER_STATES) {
+        fprintf(stderr, "[d3d9] SetRenderState(state %u, value 0x%x): invalid state\n", state, val);
+        FAIL_RET(D3DERR_INVALIDCALL, 3);
+    }
     if (!dev9_rs_valid(state, val)) {
         fprintf(stderr, "[d3d9] SetRenderState(state %u, value 0x%x): invalid value for state\n", state, val);
         FAIL_RET(D3DERR_INVALIDCALL, 3);
-    }
-    if (state == 4034u /* D3DRS_SRGBWRITEENABLE */) {
-        uint32_t v = val ? 1u : 0u;
-        if (ctx->srgb_write == v) { g_state_cache.rs_skipped++; RET(D3D_OK, 3); }
-        ctx->srgb_write = v;
-        hle_d3d9_metal_set_srgb_write((int)v);
-        g_state_cache.rs_written++;
-        RET(D3D_OK, 3);
     }
     if (state < MAX_RENDER_STATES) {
         if (ctx->render_states[state] == val) {
@@ -1822,6 +2210,10 @@ void dev9_SetRenderState(void) {
         ctx->render_states[state] = val;
         sb9_mark(ctx, SBK_RS, state, 1);
         g_state_cache.rs_written++;
+        /* Keep the eager sRGB-write hook consistent with the stored state. */
+        if (state == D3DRS_SRGBWRITEENABLE) hle_d3d9_metal_set_srgb_write((int)(val ? 1u : 0u));
+        if (state == D3DRS_BLENDFACTOR && hle_d3d9_gpu && hle_d3d9_gpu->set_blend_color)
+            hle_d3d9_gpu->set_blend_color(val);
     }
     RET(D3D_OK, 3);
 }
@@ -1831,9 +2223,11 @@ void dev9_GetRenderState(void) {
     uint32_t state = A32(1);
     uint32_t pVal = A32(2);
     if (!pVal) FAIL_RET(D3DERR_INVALIDCALL, 3);
+    /* Public D3DRENDERSTATETYPE ends at D3DRS_BLENDOPALPHA (209); higher
+     * states are invalid (MSDN: GetRenderState returns D3DERR_INVALIDCALL). */
+    if (state >= MAX_RENDER_STATES) FAIL_RET(D3DERR_INVALIDCALL, 3);
     d3d9_device_ctx_t *ctx = (d3d9_device_ctx_t *)OBJ_CTX(self);
-    if (state == 4034u) MEM32(pVal) = ctx->srgb_write;
-    else if (state < MAX_RENDER_STATES) {
+    if (state < MAX_RENDER_STATES) {
         MEM32(pVal) = ctx->render_states[state];
     } else {
         MEM32(pVal) = 0;
@@ -1907,6 +2301,8 @@ void dev9_GetTexture(void) {
 }
 
 void dev9_SetTexture(void) {
+    { char b[256]; FT("SetTexture stage %u %s ret=0x%08X\n", A32(1), ft_obj(A32(2), b, sizeof b), MEM32(g_esp)); }
+    if (g_ft_active) ft_dump_texture(A32(2));
     uint32_t self = A32(0);
     uint32_t stage = A32(1);
     uint32_t pTex = A32(2);
@@ -2054,6 +2450,7 @@ void dev9_GetCurrentTexturePalette(void) {
 }
 
 void dev9_SetScissorRect(void) {
+    if (A32(1)) { int32_t *r = (int32_t *)hle_ptr(A32(1)); FT("SetScissorRect %d,%d-%d,%d\n", r[0], r[1], r[2], r[3]); }
     uint32_t self = A32(0);
     uint32_t pRect = A32(1);
     if (!pRect) FAIL_RET(D3DERR_INVALIDCALL, 2);
@@ -2361,7 +2758,7 @@ static void *ensure_ffp_pipeline_ex(d3d9_device_ctx_t *ctx, uint32_t *out_stride
         memcpy(&stages[i].bumpenv_loffset, &blo, 4);
     }
     desc.stages = stages;
-    desc.texture_factor = ctx->render_states[60];
+    desc.texture_factor = ctx->render_states[D3DRS_TEXTUREFACTOR];
     /* world/view/proj */
     {
         float *w = (float *)&ctx->transforms[D3DTS_WORLD];
@@ -2629,11 +3026,29 @@ static int draw_shader_pair_invalid(d3d9_device_ctx_t *ctx, const char *caller) 
 __attribute__((weak)) void hle_d3d9_metal_set_vertex_stream0(uint32_t offset, uint32_t stride) {
     (void)offset; (void)stride;
 }
+static int stream0_old_mode(void) {
+    static int v = -1;
+    if (v < 0) { const char *e = getenv("HLE_STREAM0_OLD"); v = e && *e == '1'; }
+    return v;
+}
+/* A/B diagnostic: restore the pre-a3b1a0f behaviour (offset folded into the
+ * draw's vertex start) when HLE_STREAM0_OLD=1. */
+static uint32_t stream0_fold_vertices(d3d9_device_ctx_t *ctx, uint32_t stride) {
+    uint32_t off = ctx->streams[0].offset;
+    if (!stream0_old_mode()) return 0;
+    if (!off) return 0;
+    if (stride && off % stride == 0) return off / stride;
+    fprintf(stderr, "[d3d9] A/B stream0 offset %u not a multiple of stride %u\n", off, stride);
+    return 0;
+}
 static void push_stream0(d3d9_device_ctx_t *ctx, uint32_t stride) {
-    hle_d3d9_metal_set_vertex_stream0(ctx->streams[0].offset, stride);
+    hle_d3d9_metal_set_vertex_stream0(stream0_old_mode() ? 0 : ctx->streams[0].offset, stride);
 }
 
 void dev9_DrawPrimitive(void) {
+    FT("DrawPrimitive type %u start %u count %u\n", A32(1), A32(2), A32(3));
+    if (g_ft_active) ft_draw_state((d3d9_device_ctx_t *)OBJ_CTX(A32(0)));
+    if (g_ft_active) ft_before_draw(((d3d9_device_ctx_t *)OBJ_CTX(A32(0)))->render_target, A32(3) <= 2);
     /* (this, PrimitiveType, StartVertex, PrimitiveCount) */
     uint32_t self = A32(0);
     uint32_t type = A32(1);
@@ -2670,6 +3085,7 @@ void dev9_DrawPrimitive(void) {
          * the Metal vertex descriptor is created inside create_pipeline(). */
         if (!ctx->streams[0].stride && ctx->fvf) stride = fvf_stride(ctx->fvf);
         push_stream0(ctx, stride);
+        start += stream0_fold_vertices(ctx, stride);
 
         int use_ffp = 0;
         void *pipe = NULL;
@@ -2738,6 +3154,9 @@ void dev9_DrawPrimitive(void) {
 }
 
 void dev9_DrawIndexedPrimitive(void) {
+    if (g_ft_active) ft_draw_state((d3d9_device_ctx_t *)OBJ_CTX(A32(0)));
+    if (g_ft_active) ft_before_draw(((d3d9_device_ctx_t *)OBJ_CTX(A32(0)))->render_target, 0);
+    FT("DrawIndexedPrimitive type %u base %d min %u num %u start %u count %u\n", A32(1), (int32_t)A32(2), A32(3), A32(4), A32(5), A32(6));
     /* (this, PrimitiveType, BaseVertexIndex, MinVertexIndex, NumVertices, startIndex, primCount) */
     uint32_t self = A32(0), type = A32(1), base = A32(2), min_vtx = A32(3), num_vtx = A32(4), start = A32(5), count = A32(6);
     (void)min_vtx;
@@ -2764,6 +3183,7 @@ void dev9_DrawIndexedPrimitive(void) {
      * before create_pipeline()/ensure_ffp_pipeline() runs. */
     if (!ctx->streams[0].stride && ctx->fvf) stride = fvf_stride(ctx->fvf);
     push_stream0(ctx, stride);
+    base += stream0_fold_vertices(ctx, stride);
 
     void *pipe = NULL;
     if (ctx->vertex_shader && ctx->pixel_shader) {
@@ -2886,6 +3306,7 @@ void dev9_DrawIndexedPrimitive(void) {
 }
 
 void dev9_DrawPrimitiveUP(void) {
+    { float *v = (float *)hle_ptr(A32(3)); FT("DrawPrimitiveUP type %u count %u stride %u v0 %.2f %.2f %.2f %.2f\n", A32(1), A32(2), A32(4), v ? v[0] : 0, v ? v[1] : 0, v ? v[2] : 0, v ? v[3] : 0); }
     /* (this, PrimitiveType, PrimitiveCount, pVertexStreamZeroData, VertexStreamZeroStride) */
     uint32_t self = A32(0);
     uint32_t type = A32(1);
@@ -2893,6 +3314,7 @@ void dev9_DrawPrimitiveUP(void) {
     uint32_t data_ptr = A32(3);
     uint32_t stride = A32(4);
     d3d9_device_ctx_t *ctx = (d3d9_device_ctx_t *)OBJ_CTX(self);
+    if (g_ft_active) ft_draw_state(ctx);
 
     apply_render_state(ctx);
     apply_shader_resources(ctx);
@@ -2985,6 +3407,7 @@ void dev9_DrawPrimitiveUP(void) {
 }
 
 void dev9_DrawIndexedPrimitiveUP(void) {
+    FT("DrawIndexedPrimitiveUP type %u num %u count %u stride %u\n", A32(1), A32(3), A32(4), A32(7));
     /* (this, PrimitiveType, MinVertexIndex, NumVertices, PrimitiveCount, pIndexData, IndexDataFormat, pVertexStreamZeroData, VertexStreamZeroStride) */
     RET(D3D_OK, 9);
 }
@@ -3158,6 +3581,7 @@ void dev9_ProcessVertices(void) {
 void dev9_CreateVertexDeclaration(void);
 
 void dev9_SetVertexDeclaration(void) {
+    FT("SetVertexDeclaration 0x%x\n", A32(1));
     uint32_t self = A32(0);
     uint32_t pDecl = A32(1);
     d3d9_device_ctx_t *ctx = (d3d9_device_ctx_t *)OBJ_CTX(self);
@@ -3177,6 +3601,7 @@ void dev9_GetVertexDeclaration(void) {
 }
 
 void dev9_SetFVF(void) {
+    FT("SetFVF 0x%x\n", A32(1));
     uint32_t self = A32(0);
     uint32_t fvf = A32(1);
     d3d9_device_ctx_t *ctx = (d3d9_device_ctx_t *)OBJ_CTX(self);
@@ -3197,6 +3622,7 @@ void dev9_GetFVF(void) {
 void dev9_CreateVertexShader(void);
 
 void dev9_SetVertexShader(void) {
+    FT("SetVertexShader 0x%x\n", A32(1));
     uint32_t self = A32(0);
     uint32_t pShader = A32(1);
     d3d9_device_ctx_t *ctx = (d3d9_device_ctx_t *)OBJ_CTX(self);
@@ -3216,6 +3642,7 @@ void dev9_GetVertexShader(void) {
 }
 
 void dev9_SetVertexShaderConstantF(void) {
+    FT("SetVertexShaderConstantF c%u n %u\n", A32(1), A32(3));
     uint32_t self = A32(0);
     uint32_t start = A32(1);
     uint32_t pData = A32(2);
@@ -3286,6 +3713,7 @@ void dev9_GetVertexShaderConstantB(void) {
 }
 
 void dev9_SetStreamSource(void) {
+    FT("SetStreamSource %u vb 0x%x off %u stride %u\n", A32(1), A32(2), A32(3), A32(4));
     uint32_t self = A32(0);
     uint32_t stream = A32(1);
     uint32_t pData = A32(2);
@@ -3400,6 +3828,7 @@ void dev9_GetIndices(void) {
 void dev9_CreatePixelShader(void);
 
 void dev9_SetPixelShader(void) {
+    FT("SetPixelShader 0x%x\n", A32(1));
     uint32_t self = A32(0);
     uint32_t pShader = A32(1);
     d3d9_device_ctx_t *ctx = (d3d9_device_ctx_t *)OBJ_CTX(self);
@@ -3419,6 +3848,9 @@ void dev9_GetPixelShader(void) {
 }
 
 void dev9_SetPixelShaderConstantF(void) {
+    if (A32(2)) { float *f = (float *)hle_ptr(A32(2)); uint32_t n = A32(3);
+        FT("SetPixelShaderConstantF c%u n %u: %.3f %.3f %.3f %.3f%s\n", A32(1), n, f[0], f[1], f[2], f[3], n > 1 ? " ..." : "");
+        for (uint32_t k = 1; k < n && k < 8; k++) FT("    c%u: %.3f %.3f %.3f %.3f\n", A32(1) + k, f[4*k], f[4*k+1], f[4*k+2], f[4*k+3]); }
     uint32_t self = A32(0);
     uint32_t start = A32(1);
     uint32_t pData = A32(2);

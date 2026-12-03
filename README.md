@@ -62,6 +62,11 @@ Tests run with a 60 second limit each; exit code 142 means a test hung.
 
 ## Recent changes
 
+- Closer Direct3D 9 parity for adapter caps, presentation, render states,
+  samplers and fixed function, textures, formats and render targets, state
+  blocks and the shader API, each with tests.
+- Opt-in diagnostics (`HLE_PERF_SPLIT`, `HLE_WAITTRACE`, `HLE_SYNCTRACE`,
+  `HLE_EXITDIAG`), off by default.
 - `Present` now shows the back buffer in the SDL window (a `CAMetalLayer`),
   including the gamma ramp and scaling with `pSrcRect`/`pDestRect`; hidden
   windows and the SDL dummy driver still render off-screen only.

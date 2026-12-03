@@ -51,15 +51,33 @@ int main(void)
     ok("blend caps match blend_factor()'s 1..10",
        caps->SrcBlendCaps == D3D9_CAPS_BLEND_ZERO_TO_INVDESTCOLOR &&
        caps->DestBlendCaps == D3D9_CAPS_BLEND_ZERO_TO_INVDESTCOLOR);
-    ok("min+mag point filtering advertised",
-       caps->TextureFilterCaps == (D3D9_CAPS_TEXFILTER_MINFPOINT |
-                                   D3D9_CAPS_TEXFILTER_MAGFPOINT));
-    ok("cube sampler uses the same nearest filter",
+    ok("min+mag+mip point+linear filtering advertised",
+       (caps->TextureFilterCaps & (D3D9_CAPS_TEXFILTER_MINFPOINT |
+                                   D3D9_CAPS_TEXFILTER_MAGFPOINT |
+                                   D3D9_CAPS_TEXFILTER_MINFLINEAR |
+                                   D3D9_CAPS_TEXFILTER_MAGFLINEAR |
+                                   D3D9_CAPS_TEXFILTER_MIPFPOINT |
+                                   D3D9_CAPS_TEXFILTER_MIPFLINEAR)) ==
+       (D3D9_CAPS_TEXFILTER_MINFPOINT |
+        D3D9_CAPS_TEXFILTER_MAGFPOINT |
+        D3D9_CAPS_TEXFILTER_MINFLINEAR |
+        D3D9_CAPS_TEXFILTER_MAGFLINEAR |
+        D3D9_CAPS_TEXFILTER_MIPFPOINT |
+        D3D9_CAPS_TEXFILTER_MIPFLINEAR));
+    ok("cube sampler uses the same filter",
        caps->CubeTextureFilterCaps == caps->TextureFilterCaps);
-    ok("no mip filtering advertised",
-       (caps->TextureFilterCaps & 0x00030000u) == 0);
-    ok("clamp addressing advertised", caps->TextureAddressCaps == D3D9_CAPS_ADDRESS_CLAMP);
-    ok("no anisotropy advertised", caps->MaxAnisotropy == 1);
+    ok("all 5 addressing modes advertised",
+       (caps->TextureAddressCaps & (D3D9_CAPS_ADDRESS_WRAP |
+                                    D3D9_CAPS_ADDRESS_MIRROR |
+                                    D3D9_CAPS_ADDRESS_CLAMP |
+                                    D3D9_CAPS_ADDRESS_BORDER |
+                                    D3D9_CAPS_ADDRESS_MIRRORONCE)) ==
+       (D3D9_CAPS_ADDRESS_WRAP |
+        D3D9_CAPS_ADDRESS_MIRROR |
+        D3D9_CAPS_ADDRESS_CLAMP |
+        D3D9_CAPS_ADDRESS_BORDER |
+        D3D9_CAPS_ADDRESS_MIRRORONCE));
+    ok("anisotropy advertised (>=16)", caps->MaxAnisotropy >= 16);
     ok("texture caps are PERSPECTIVE|ALPHA|CUBEMAP only",
        caps->TextureCaps == (D3D9_CAPS_TEX_PERSPECTIVE | D3D9_CAPS_TEX_ALPHA |
                              D3D9_CAPS_TEX_CUBEMAP));
@@ -99,11 +117,11 @@ int main(void)
      * D24S8, D24FS8 (8-bit stencil) are really creatable. D15S1/D24X4S4 are not.
      */
     static const uint32_t depth_ok[] = {
-        D3DFMT_D16, D3DFMT_D24X8, D3DFMT_D32,
+        D3DFMT_D16, D3DFMT_D16_LOCKABLE, D3DFMT_D24X8, D3DFMT_D32,
         D3DFMT_D32F_LOCKABLE, D3DFMT_D24S8, D3DFMT_D24FS8
     };
     static const uint32_t depth_bad[] = {
-        D3DFMT_D15S1, D3DFMT_D24X4S4, D3DFMT_D16_LOCKABLE,
+        D3DFMT_D15S1, D3DFMT_D24X4S4,
         D3DFMT_D32_LOCKABLE, D3DFMT_UNKNOWN, D3DFMT_A8R8G8B8
     };
     a_fmt[4] = D3DUSAGE_DEPTHSTENCIL;
@@ -149,7 +167,7 @@ int main(void)
     ok("QUERY_SRGBWRITE is OK for BGRA8",
        call("IDirect3D9::CheckDeviceFormat", 7, a_fmt) == D3D_OK);
     a_fmt[5] = D3DRTYPE_CUBETEXTURE;
-    ok("QUERY_SRGBWRITE ist für Cube-Texture NOTAVAILABLE",
+    ok("QUERY_SRGBWRITE for a cube texture is NOTAVAILABLE",
        call("IDirect3D9::CheckDeviceFormat", 7, a_fmt) == D3DERR_NOTAVAILABLE);
     a_fmt[5] = D3DRTYPE_SURFACE;
     a_fmt[6] = D3DFMT_DXT1;
@@ -209,11 +227,11 @@ int main(void)
        call("IDirect3D9::CheckDeviceMultiSampleType", 7, a_ms) == D3DERR_NOTAVAILABLE);
 
     /* ---- CheckDeviceType / CheckDeviceFormatConversion at device start ----
-     * CheckDeviceType antwortet ehrlich für Fenster und Vollbild und für alle
-     * üblichen Backbufferformate; nur die beiden wirklich anlegbaren (BGRA8)
-     * werden bestätigt, R5G6B5/X1R5G5B5/A2R10G10B10 werden als NOTAVAILABLE
-     * gemeldet, weil der HLE kein Render Target in diesen Formaten erzeugen
-     * kann ("was nicht geht, ehrlich ablehnen").
+     * CheckDeviceType answers honestly for windowed and full screen and for all
+     * usual back buffer formats; only the two that can really be created (BGRA8)
+     * are confirmed, R5G6B5/X1R5G5B5/A2R10G10B10 are reported as NOTAVAILABLE
+     * because the HLE cannot create a render target in these formats
+     * ("refuse honestly what does not work").
      */
     uint32_t a_ct[6] = { d3d9, 0, D3DDEVTYPE_HAL, D3DFMT_X8R8G8B8,
                          D3DFMT_X8R8G8B8, 1 };
@@ -248,7 +266,7 @@ int main(void)
        call("IDirect3D9::CheckDeviceType", 6, a_ct) == D3DERR_INVALIDCALL);
     a_ct[1] = 0; a_ct[2] = D3DDEVTYPE_HAL; a_ct[4] = D3DFMT_X8R8G8B8; a_ct[3] = D3DFMT_X8R8G8B8;
     a_ct[5] = 2;
-    ok("CheckDeviceType ungültiger Windowed-Flag INVALIDCALL",
+    ok("CheckDeviceType invalid Windowed flag INVALIDCALL",
        call("IDirect3D9::CheckDeviceType", 6, a_ct) == D3DERR_INVALIDCALL);
     a_ct[5] = 1;
 

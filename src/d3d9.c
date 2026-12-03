@@ -424,6 +424,14 @@ void init_d3d9_vtables(void) {
 
 static void s_Direct3DCreate9(void) {
     uint32_t sdk_version = A32(0);
+    /* Public d3d9.h: D3D_SDK_VERSION is 32, D3D9b_SDK_VERSION is 31, and both
+     * carry bit 31 when the program is built with D3D_DEBUG_INFO. */
+    uint32_t base = sdk_version & 0x7FFFFFFFu;
+    if (base != D3D_SDK_VERSION && base != D3D_SDK_VERSION - 1) {
+        T("Direct3DCreate9(SDKVersion=%u) != D3D_SDK_VERSION (%u) -> NULL\n",
+          sdk_version, D3D_SDK_VERSION);
+        RET(0, 1);
+    }
     init_d3d9_vtables();
 
     uint32_t o = hle_com_new(g_vt_d3d9, 16);

@@ -18,7 +18,10 @@ void d9_QueryInterface(void) {
 }
 
 void d9_RegisterSoftwareDevice(void) {
-    RET(D3D_OK, 2);
+    uint32_t pInitializeFunction = A32(1);
+    if (!pInitializeFunction) FAIL_RET(D3DERR_INVALIDCALL, 2);
+    /* Software rasterizer not supported in this HLE. */
+    RET(D3DERR_NOTAVAILABLE, 2);
 }
 
 void d9_GetAdapterCount(void) {
@@ -29,7 +32,6 @@ void d9_GetAdapterIdentifier(void) {
     uint32_t adapter = A32(1);
     uint32_t flags = A32(2);
     uint32_t pOut = A32(3);
-    (void)flags;
     if (adapter != 0 || !pOut) FAIL_RET(D3DERR_INVALIDCALL, 4);
 
     D3DADAPTER_IDENTIFIER9 *id = (D3DADAPTER_IDENTIFIER9 *)hle_ptr(pOut);
@@ -40,11 +42,14 @@ void d9_GetAdapterIdentifier(void) {
     snprintf(id->DeviceName, sizeof(id->DeviceName), "\\\\.\\DISPLAY1");
     id->DriverVersionLow = 0x00010001;
     id->DriverVersionHigh = 0x00010000;
-    id->VendorId = 0x0000;          /* generic */
-    id->DeviceId = 0x0000;          /* generic */
+    /* Apple vendor ID (0x106B), generic device ID for Metal renderer */
+    id->VendorId = 0x106B;
+    id->DeviceId = 0x0001;
     id->SubSysId = 0;
     id->Revision = 0;
+    /* Not WHQL certified: 0, with or without D3DENUM_WHQL_LEVEL. */
     id->WHQLLevel = 0;
+    (void)flags;
 
     /* A stable pseudo-GUID for the adapter */
     static const uint8_t s_guid[16] = {
@@ -95,13 +100,13 @@ void d9_CheckDeviceType(void) {
     if (adapter != 0u) FAIL_RET(D3DERR_INVALIDCALL, 6);
     if (dev_type != D3DDEVTYPE_HAL) FAIL_RET(D3DERR_NOTAVAILABLE, 6);
     if (windowed != 0u && windowed != 1u) FAIL_RET(D3DERR_INVALIDCALL, 6);
-    /* Der Adapter meldet nur X8R8G8B8 (und das baugleiche A8R8G8B8) als
-     * Anzeigeformat; alles andere kann der Metal-Backend nicht präsentieren. */
+    /* The adapter reports only X8R8G8B8 (and the equivalent A8R8G8B8) as
+      * display format; the Metal backend cannot present anything else. */
     if (display != D3DFMT_X8R8G8B8 && display != D3DFMT_A8R8G8B8)
         FAIL_RET(D3DERR_NOTAVAILABLE, 6);
-    /* Ein Backbuffer, den wir als Render Target wirklich anlegen können
-     * (create_render_target() erzeugt nur BGRA8). R5G6B5, X1R5G5B5 und
-     * A2R10G10B10 werden daher ehrlich als NOTAVAILABLE gemeldet. */
+    /* A back buffer we can really create as a render target
+      * (create_render_target() only makes BGRA8). R5G6B5, X1R5G5B5 and
+      * A2R10G10B10 are therefore reported honestly as NOTAVAILABLE. */
     if (backbuffer != D3DFMT_A8R8G8B8 && backbuffer != D3DFMT_X8R8G8B8)
         FAIL_RET(D3DERR_NOTAVAILABLE, 6);
     RET(D3D_OK, 6);
@@ -148,8 +153,10 @@ void fill_device_caps(D3DCAPS9 *c) {
 
 void d9_GetDeviceCaps(void) {
     uint32_t adapter = A32(1);
+    uint32_t dev_type = A32(2);
     uint32_t pCaps = A32(3);
     if (adapter != 0 || !pCaps) FAIL_RET(D3DERR_INVALIDCALL, 4);
+    if (dev_type != D3DDEVTYPE_HAL) FAIL_RET(D3DERR_NOTAVAILABLE, 4);
 
     D3DCAPS9 *c = (D3DCAPS9 *)hle_ptr(pCaps);
     fill_device_caps(c);
@@ -157,7 +164,7 @@ void d9_GetDeviceCaps(void) {
 }
 
 void d9_GetAdapterMonitor(void) {
-    /* Programs match this against MonitorFromWindow(hFocusWindow, ...).
+    /* The game matches this against MonitorFromWindow(hFocusWindow, ...).
      * win32_extra returns the canonical HMONITOR 1, so IDirect3D9 must return
      * the same handle or the adapter lookup falls through to adapter 1 (which
      * has no modes) and the resolution list becomes empty. */
@@ -188,6 +195,9 @@ void d9_CreateDevice(void) {
     if (adapter != 0 || !pParams || !ppDevice) {
         FAIL_RET(D3DERR_INVALIDCALL, 7);
     }
+    if (dev_type != D3DDEVTYPE_HAL) {
+        FAIL_RET(D3DERR_NOTAVAILABLE, 7);
+    }
     const D3DPRESENT_PARAMETERS *params = (const D3DPRESENT_PARAMETERS *)hle_ptr(pParams);
     if (!params->Windowed) hle_d3d9_set_current_mode(params->BackBufferWidth, params->BackBufferHeight);
     if (!d3d9_vsync_interval_valid(params->PresentationInterval, params->Windowed)) {
@@ -207,8 +217,11 @@ void d9_CreateDevice(void) {
     init_d3d9_vtables();
 
     d3d9_device_ctx_t *ctx = (d3d9_device_ctx_t *)calloc(1, sizeof(*ctx));
-    /* Public D3D9 defaults the HLE cannot take from zero-init:
-     * D3DRS_COLORWRITEENABLE* default to 0xF (MSDN "Saving Pixel State"). */
+    /* Public D3D9 defaults (d3d9types.h / MSDN state tables): zero-init is
+     * insufficient, seed the documented defaults instead. */
+    d3d9_seed_default_render_states(ctx);
+    /* Public D3D9 default: D3DRS_COLORWRITEENABLE* = 0xF (MSDN "Saving Pixel
+     * State"). */
     ctx->render_states[D3DRS_COLORWRITEENABLE] = 0xFu;
     ctx->render_states[D3DRS_COLORWRITEENABLE1] = 0xFu;
     ctx->render_states[D3DRS_COLORWRITEENABLE2] = 0xFu;
@@ -274,9 +287,15 @@ void d9_CreateDevice(void) {
     ctx->self = o;
     SET_OBJ_CTX(o, ctx);
 
-    /* Create initial default backbuffer render target */
+    /* Create initial default backbuffer render target. The backbuffer stays
+     * CPU-lockable (D3DX helpers such as ID3DXFont draw into it via LockRect;
+     * explicit CreateRenderTarget surfaces honour their Lockable flag). */
     uint32_t bb_fmt = ctx->pp.BackBufferFormat ? ctx->pp.BackBufferFormat : D3DFMT_A8R8G8B8;
     ctx->render_target = create_surface_internal(ctx, ctx->viewport.Width, ctx->viewport.Height, bb_fmt, D3DUSAGE_RENDERTARGET, D3DPOOL_DEFAULT);
+    if (ctx->render_target) {
+        d3d9_surface_ctx_t *bb = (d3d9_surface_ctx_t *)OBJ_CTX(ctx->render_target);
+        if (bb) bb->lockable = 1;
+    }
 
     /* Create depth-stencil surface if requested. Its format comes from the
      * presentation parameters; the backend must create the same attachment or

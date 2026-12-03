@@ -26,7 +26,7 @@ static uint32_t call(const char *name, int n, const uint32_t *a) { return hle_ca
 static const char *FX =
     "texture SrcTex;\n"
     "float4 Tint;\n"
-    "sampler2D S = sampler_state { Texture = (SrcTex); MinFilter = %s; MagFilter = %s; };\n"
+    "sampler2D S = sampler_state { Texture = (SrcTex); MinFilter = %s; MagFilter = %s; AddressU = Clamp; AddressV = Clamp; };\n"
     "void VS(float4 pos : POSITION, float2 uv : TEXCOORD0, out float4 oPos : POSITION, out float2 oUv : TEXCOORD0)\n"
     "{ oPos = pos; oUv = uv; }\n"
     "float4 PS(float2 uv : TEXCOORD0) : COLOR { return tex2D(S, uv) * Tint * SCALE; }\n"

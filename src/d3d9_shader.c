@@ -213,10 +213,11 @@ typedef struct {
     uint32_t inputs_mask;
     uint8_t  ps_in_dcl[16], ps_in_usage[16], ps_in_index[16];
     uint8_t  vs_in_dcl[16], vs_in_usage[16], vs_in_index[16];
-    uint8_t  vs_out_dcl[12], vs_out_usage[12], vs_out_index[12];
+    /* vs_3_0 declares oT0..oT15, not just oT0..oT11. */
+    uint8_t  vs_out_dcl[16], vs_out_usage[16], vs_out_index[16];
     uint32_t samplers_mask;
     uint32_t sampler_kind[16];
-    uint32_t def_f_set, def_i_set, def_b_set;
+    uint32_t def_f_set[8], def_i_set, def_b_set;
     float    def_f[256][4];
     int      def_i[16][4];
     int      def_b[16][4];
@@ -292,11 +293,11 @@ static void reg_expr(ctx_t *c, const operand_t *op, char *out, size_t n) {
     case D3DSPR_CONST:
         if (op->rel) {
             if (op->rel_type == D3DSPR_LOOP)
-                snprintf(out, n, "c[int(s.aL[%u].x) + %u]", op->rel_num, op->num);
+                snprintf(out, n, "d3d9_const_rel(c, int(s.aL[%u].x) + %u)", op->rel_num, op->num);
             else
-                snprintf(out, n, "c[int(s.a0.x) + %u]", op->num);
+                snprintf(out, n, "d3d9_const_rel(c, int(s.a0.x) + %u)", op->num);
         }
-        else if (c->def_f_set & (1u << op->num)) {
+        else if (c->def_f_set[op->num >> 5] & (1u << (op->num & 31u))) {
             const float *v = c->def_f[op->num];
             snprintf(out, n, "float4(%.9g,%.9g,%.9g,%.9g)", v[0], v[1], v[2], v[3]);
         } else snprintf(out, n, "c[%u]", op->num);
@@ -398,6 +399,15 @@ static int src_expr(ctx_t *c, const operand_t *op, char *out, size_t n) {
     char v[128];
     snprintf(v, sizeof(v), "%s%s", base, sw);
 
+    /* D3D9: reading from int registers (a0, i#, aL) as float source converts
+     * int->float without swizzling (matching ref.c src()). */
+    int src_is_int = (op->type == D3DSPR_CONSTINT ||
+                      (!c->ps && op->type == D3DSPR_ADDR) ||
+                      op->type == D3DSPR_LOOP);
+    if (src_is_int) {
+        snprintf(v, sizeof(v), "float4((%s).x, (%s).y, (%s).z, (%s).w)", base, base, base, base);
+    }
+
     switch (op->mod) {
     case 0:  snprintf(out, n, "%s", v); break;
     case 1:  snprintf(out, n, "(-%s)", v); break;
@@ -425,10 +435,12 @@ static int dst_expr(ctx_t *c, const operand_t *op, char *out, size_t n) {
         fail(c, "token %u: relative destination addressing is not supported", c->cur_token);
         return -1;
     }
-    if (op->dmod & ~(1u | 2u | 4u)) {
-        fail(c, "token %u: unknown destination modifier 0x%X", c->cur_token, op->dmod);
-        return -1;
-    }
+    /* Only D3DSPDM bit 0 (saturate) is defined by the public D3D9 spec and only
+     * that bit is used below (assign).  The reference (ref.c) reads the full
+     * nibble but ignores every reserved bit, so do not reject a destination
+     * whose reserved modifier bits happen to be set - that would desynchronise
+     * an otherwise valid stream. */
+    (void)op;
     reg_expr(c, op, out, n);
     return 0;
 }
@@ -473,8 +485,36 @@ static int assign(ctx_t *c, stmtbuf_t *t, const operand_t *dst, const char *expr
         e = clamped;
     }
     if (!dst->mask) {
-        fail(c, "token %u: destination has an empty write mask", c->cur_token);
-        return -1;
+        /* Empty write mask: the instruction writes no component.  The public
+         * reference (ref.c store) only writes the masked components, so an
+         * empty mask is a no-op, not an error - keep the stream aligned. */
+        return 0;
+    }
+    /* A D3D9 instruction reads every source from the register state BEFORE it
+     * writes its destination. assign() emits one statement per masked
+     * component, so an in-place operation such as ADD r0.xyz, -r0.x, c0 would
+     * otherwise read the already overwritten .x for .y and .z. Evaluate the
+     * whole vector into a private temporary first; the token index makes the
+     * name unique even when several instructions share a scope. */
+    {
+        char tmp[64];
+        int is_int = int_dst_register(c, dst->type);
+        int is_bool = dst->type == D3DSPR_CONSTBOOL || dst->type == D3DSPR_PREDICATE;
+        snprintf(tmp, sizeof tmp, "d3d9_val_%s_%u",
+                 is_int ? "i" : is_bool ? "b" : "f", c->cur_token);
+        if (is_int) {
+            /* An int destination may read a float4 expression (round(), mov)
+             * or an int4 register file (s.a0, s.aL[], s.ci[]).  An explicit
+             * float4(...) constructor accepts both in MSL, and the per-component
+             * int() casts below restore the destination type.  Guessing the
+             * source type from the expression text was fragile. */
+            stmts(t, "    float4 %s = float4(%s);\n", tmp, e);
+        } else if (is_bool) {
+            stmts(t, "    bool4 %s = bool4(%s);\n", tmp, e);
+        } else {
+            stmts(t, "    float4 %s = %s;\n", tmp, e);
+        }
+        e = tmp;
     }
     /* The Metal backend binds exactly one colour attachment (oC0) and has no
      * fragment-depth output. Writing oC1..oC3 or oDepth would be silently
@@ -695,19 +735,21 @@ static opinfo_t effective_op_info(const ctx_t *c, uint16_t op) {
         if (v >= kOps[i].minv && v <= kOps[i].maxv) return kOps[i];
     }
     const opinfo_t *base = op_info(op);
-    return base ? *base : (opinfo_t){ 0, 0, 0, 0, 0, 0 };
+    /* Unknown opcode: the public reference (ref.c arity default) treats it as a
+     * no-op with one destination and one source token, so the operand layout
+     * stays aligned.  Return that default instead of {0,0,...}. */
+    return base ? *base : (opinfo_t){ op, 1, 1, (uint8_t)c->ps, 0x00, 0xFF };
 }
 
 /* Is an address-register token expected after the relative operand just read?
- * Shader model 2+ always has one. vs_1_1 addresses through a0.x implicitly,
- * but some compilers (vkd3d) write the a0 token there too; a0 is never a
- * regular source in vs_1_1, so such a token can only be that one. */
+ * Only shader model 2.0+ encodes an explicit relative-address token; in
+ * vs_1_1/ps_1_1 relative addressing is implicit via a0, so the token that
+ * follows a relative operand is the next instruction.  Consuming a token that
+ * merely looks like an address register here (e.g. 0xb0000000, bit-identical
+ * to a predicated NOP) desynchronises the stream against the reference. */
 static int rel_token_follows(const ctx_t *c, const uint32_t *tokens, uint32_t n, uint32_t pos) {
-    if (c->major >= 2) return 1;
-    if (c->ps || pos >= n) return 0;
-    uint32_t t = tokens[pos];
-    uint32_t type = ((t >> 28u) & 7u) | (((t >> 11u) & 3u) << 3u);
-    return (t >> 31u) && type == 3u /* D3DSPR_ADDR */;
+    (void)tokens; (void)n; (void)pos;
+    return c->major >= 2;
 }
 
 /* Number of tokens following the opcode token. Relative-address tokens
@@ -760,9 +802,15 @@ static uint32_t predicate_token_index(ctx_t *c, const uint32_t *tokens,
 static void emit_preamble(ctx_t *c) {
     strbuf_t *b = &c->out;
     sb(b, "// Translated from D3D9 %s_%u_%u\n", c->ps ? "ps" : "vs", c->major, c->minor);
-    sb(b, "#include <metal_stdlib>\nusing namespace metal;\n\n");
+    /* D3D9 arithmetic needs IEEE behaviour for inf/0 (rsq(0) = FLT_MAX, then
+     * FLT_MAX * 0): Metal's default fast-math assumes no inf/NaN and returns
+     * FLT_MAX or NaN instead of 0.  Ask for safe math in every translated shader. */
+    sb(b, "#include <metal_stdlib>\nusing namespace metal;\n#pragma METAL fp math_mode(safe)\n\n");
     sb(b, "struct D3D9REGS {\n"
-          "    float4 r[16]; float4 v[16]; float4 t[8]; float4 oT[8]; float4 oD[2];\n"
+          /* vs_3_0 has oT0..oT15; earlier models have oT0..oT7.  The register
+           * file must have 16 slots even when only the first eight are
+           * published as texture coordinates. */
+          "    float4 r[16]; float4 v[16]; float4 t[8]; float4 oT[16]; float4 oD[2];\n"
           "    float4 oC[4]; float4 o[16]; float4 oPos, oFog, oPts, oDepth;\n"
           "    float4 vPos, vFace;\n"
           "    int4 a0, aL[16], ci[16];\n"
@@ -779,11 +827,34 @@ static void emit_preamble(ctx_t *c) {
            * accept p# with D3DSPSM_NOT, so MSL overload resolution needs this. */
           "static bool4 d3d9_not(bool4 v) { return !v; }\n"
           "static float4 d3d9_lit(float4 v) {\n"
-          "    float a = (v.x > 0.0f) ? v.y : 0.0f;\n"
-          "    float b = (v.x > 0.0f) ? pow(max(v.z, 0.0f), v.w) : 0.0f;\n"
-          "    return float4(1.0f, a, 0.0f, b);\n"
+          "    float a = (v.x > 0.0f) ? v.x : 0.0f;\n"
+          "    float pw = clamp(v.w, -127.9961f, 127.9961f);\n"
+          "    float b = (v.x > 0.0f && v.y > 0.0f) ? pow(v.y, pw) : 0.0f;\n"
+          "    return float4(1.0f, a, b, 1.0f);\n"
+          "}\n"
+          /* Public D3D9 log/logp: scalar, abs(src.x), log2, result replicated
+           * to all four channels; log(0) = -FLT_MAX.  The old 1e-20 floor
+           * was not documented and diverged from the CPU reference. */
+          "static float d3d9_log_scalar(float x) {\n"
+          "    x = abs(x);\n"
+          "    return (x == 0.0f) ? -3.402823466e38f : log2(x);\n"
           "}\n"
           "static float4 d3d9_nrm(float4 v) { return float4(normalize(v.xyz), v.w); }\n"
+          "static float4 d3d9_rsq(float4 v) {\n"
+          "    float4 a = abs(v);\n"
+          "    return select(rsqrt(a), float4(3.402823466e38f), a == float4(0.0f));\n"
+          "}\n");
+    sb(b, "static float4 d3d9_const_rel(constant float4 *c, int idx) {\n"
+          "    uint i = (idx < 0) ? (uint(idx) & 255u) : uint(idx);\n");
+    for (unsigned k = 0; k < 256; k++) {
+        if (c->def_f_set[k >> 5] & (1u << (k & 31u))) {
+            const float *v = c->def_f[k];
+            sb(b, "    if (i == %uu) return float4(%.9g,%.9g,%.9g,%.9g);\n",
+               k, v[0], v[1], v[2], v[3]);
+        }
+    }
+    sb(b, "    return c[i];\n"
+          "}\n"
           "static float4 d3d9_mat4x4(float4 v, constant float4 *m) {\n"
           "    return float4(dot(v, m[0]), dot(v, m[1]), dot(v, m[2]), dot(v, m[3]));\n"
           "}\n"
@@ -847,8 +918,11 @@ static void emit_preamble(ctx_t *c) {
         sb(b, "static VS_OUT d3d9_pack(thread D3D9REGS &s, constant D3D9Clip& clip) {\n"
               "    VS_OUT o; o.pos = s.oPos; o.color0 = s.oD[0]; o.color1 = s.oD[1];\n");
         for (int i = 0; i < 8; i++) sb(b, "    o.uv%d = s.oT[%d];\n", i, i);
+        /* PS v0..v15 are the VS oT0..oT15 outputs. oT8..oT15 only exist in
+         * vs_3_0; the register file above has room for all sixteen, so the
+         * former out-of-bounds read is now a valid copy. */
         for (int i = 0; i < 16; i++) sb(b, "    o.v%d = s.oT[%d];\n", i, i);
-        for (int i = 0; i < 12; i++) {
+        for (int i = 0; i < 16; i++) {
             if (!c->vs_out_dcl[i]) continue;
             uint8_t u = c->vs_out_usage[i], idx = c->vs_out_index[i];
             if (u == 0 && idx == 0) sb(b, "    o.pos = s.oT[%d];\n", i);
@@ -929,8 +1003,8 @@ static int first_pass(ctx_t *c, const uint32_t *tokens, uint32_t n) {
             i += words;   /* the for-loop below adds the opcode token */
             continue;
         }
-        if (!op_info((uint16_t)op)) { fail(c, "token %u: unknown opcode 0x%04X", i, op); return -1; }
-        if (!version_supported(c, (uint16_t)op)) {
+        int known = op_info((uint16_t)op) != NULL;
+        if (known && !version_supported(c, (uint16_t)op)) {
             fail(c, "token %u: opcode 0x%04X is not supported in %s_%u_%u",
                  i, op, c->ps ? "ps" : "vs", c->major, c->minor);
             return -1;
@@ -940,7 +1014,7 @@ static int first_pass(ctx_t *c, const uint32_t *tokens, uint32_t n) {
          * binding. The backend only binds fragment textures, so emitting a
          * sampler here would silently read an unbound texture. Reject it
          * with a clear translation error instead of a false OK. */
-        if (!c->ps && (uint16_t)op == D3DSIO_TEXLDL) {
+        if (!c->ps && known && (uint16_t)op == D3DSIO_TEXLDL) {
             fail(c, "token %u: vertex texture fetch is not supported (no vertex texture binding)", i);
             return -1;
         }
@@ -949,12 +1023,15 @@ static int first_pass(ctx_t *c, const uint32_t *tokens, uint32_t n) {
         uint32_t count = operand_count(c, tokens, n, i, &info, predicated);
         if (count == UINT32_MAX) { fail(c, "token %u: instruction overruns bytecode", i); return -1; }
         uint32_t declared = (tok >> D3DSI_INSTLENGTH_SHIFT) & 0x0Fu;
-        if (declared && declared != count) {
+        /* The length checks apply only to opcodes the public table knows; an
+         * unknown opcode is a no-op whose default arity (1,1) drives the layout
+         * and whose declared length field is ignored, exactly like ref.c. */
+        if (known && declared && declared != count) {
             fail(c, "token %u: opcode 0x%04X declares %u operands, layout needs %u",
                  i, op, declared, count);
             return -1;
         }
-        if (!declared && c->major >= 2 && count) {
+        if (known && !declared && c->major >= 2 && count) {
             fail(c, "token %u: opcode 0x%04X has no instruction length", i, op);
             return -1;
         }
@@ -1012,9 +1089,18 @@ static int first_pass(ctx_t *c, const uint32_t *tokens, uint32_t n) {
             if (check_reg(c, &d, "def") != 0) return -1;
             if (op == D3DSIO_DEF) {
                 if (d.type != D3DSPR_CONST) { fail(c, "token %u: def target is not c#", i); return -1; }
-                for (int k = 0; k < 4; k++)
-                    memcpy(&c->def_f[d.num][k], &tokens[i + 2 + k], 4);
-                c->def_f_set |= 1u << d.num;
+                for (int k = 0; k < 4; k++) {
+                    float fv;
+                    memcpy(&fv, &tokens[i + 2 + k], 4);
+                    /* Public D3D9 ps_1_x register ranges: c# is -1..+1, so
+                     * `def` literals outside that range are clamped. */
+                    if (c->ps && c->major < 2) {
+                        if (fv > 1.0f) fv = 1.0f;
+                        else if (fv < -1.0f) fv = -1.0f;
+                    }
+                    memcpy(&c->def_f[d.num][k], &fv, 4);
+                }
+                c->def_f_set[d.num >> 5] |= 1u << (d.num & 31u);
             } else {
                 if (d.type != D3DSPR_CONSTINT && d.type != D3DSPR_CONSTBOOL) {
                     fail(c, "token %u: defi/defb target is not i#/b#", i); return -1;
@@ -1134,7 +1220,13 @@ static int emit_one(ctx_t *c, const uint32_t *tokens, uint32_t idx,
                     stmtbuf_t *t, int in_sub) {
     uint32_t tok = tokens[idx];
     uint16_t op = (uint16_t)(tok & 0xFFFFu);
-    if (!op_info(op)) { fail(c, "token %u: unknown opcode 0x%04X", idx, op); return -1; }
+    if (!op_info(op)) {
+        /* Unknown opcode: the reference treats it as a no-op (exec default) but
+         * still consumes its default-arity operand tokens (handled by the caller
+         * via operand_count).  Emit nothing so the instruction stream stays
+         * aligned and the generated MSL stays valid. */
+        return 0;
+    }
     if (!version_supported(c, op)) {
         fail(c, "token %u: opcode 0x%04X is not supported in %s_%u_%u",
              idx, op, c->ps ? "ps" : "vs", c->major, c->minor);
@@ -1279,7 +1371,10 @@ static int emit_one(ctx_t *c, const uint32_t *tokens, uint32_t idx,
         break;
     case D3DSIO_MOVA:
         if (src_expr(c, &s[0], a, sizeof(a)) != 0) return -1;
-        snprintf(e, sizeof(e), "floor(%s + float4(0.5f))", a);
+        /* Public D3D9 mova rounds to nearest with .5 away from zero.
+         * floor(x + .5) differs for negative halves (e.g. -0.5 -> 0).
+         * round() returns float4; assign() handles int destination conversion. */
+        snprintf(e, sizeof(e), "round(%s)", a);
         if (assign(c, t, &d[0], e) != 0) return -1;
         break;
     case D3DSIO_ADD:
@@ -1317,7 +1412,7 @@ static int emit_one(ctx_t *c, const uint32_t *tokens, uint32_t idx,
         }
         case D3DSIO_SLT:      snprintf(e, sizeof(e), "select(float4(0.0f), float4(1.0f), %s < %s)", a, b); break;
         case D3DSIO_SGE:      snprintf(e, sizeof(e), "select(float4(0.0f), float4(1.0f), %s >= %s)", a, b); break;
-        case D3DSIO_POW:      snprintf(e, sizeof(e), "pow(%s, %s)", a, b); break;
+        case D3DSIO_POW:      snprintf(e, sizeof(e), "float4(pow(abs((%s).x), (%s).x))", a, b); break;
         case D3DSIO_CRS:      snprintf(e, sizeof(e), "float4(cross((%s).xyz, (%s).xyz), 0.0f)", a, b); break;
         case D3DSIO_LRP: {
             char cc[256];
@@ -1365,7 +1460,7 @@ static int emit_one(ctx_t *c, const uint32_t *tokens, uint32_t idx,
         break;
     case D3DSIO_RSQ:
         if (src_expr(c, &s[0], a, sizeof(a)) != 0) return -1;
-        snprintf(e, sizeof(e), "rsqrt(abs(%s))", a);
+        snprintf(e, sizeof(e), "d3d9_rsq(%s)", a);
         if (assign(c, t, &d[0], e) != 0) return -1;
         break;
     case D3DSIO_ABS:
@@ -1394,7 +1489,7 @@ static int emit_one(ctx_t *c, const uint32_t *tokens, uint32_t idx,
         case D3DSIO_EXP:
         case D3DSIO_EXPP: snprintf(e, sizeof(e), "float4(exp2((%s).w))", a); break;
         case D3DSIO_LOG:
-        case D3DSIO_LOGP: snprintf(e, sizeof(e), "float4(log2(max((%s).x, 1e-20f)))", a); break;
+        case D3DSIO_LOGP: snprintf(e, sizeof(e), "float4(d3d9_log_scalar((%s).x))", a); break;
         case D3DSIO_LIT:  snprintf(e, sizeof(e), "d3d9_lit(%s)", a); break;
         case D3DSIO_DSX:  snprintf(e, sizeof(e), "dfdx(%s)", a); break;
         case D3DSIO_DSY:  snprintf(e, sizeof(e), "dfdy(%s)", a); break;
@@ -1443,7 +1538,7 @@ static int emit_one(ctx_t *c, const uint32_t *tokens, uint32_t idx,
             fail(c, "token %u: matrix operand must be a constant register", idx);
             return -1;
         }
-        if (s[1].rel || (c->def_f_set & (1u << s[1].num))) {
+        if (s[1].rel || (c->def_f_set[s[1].num >> 5] & (1u << (s[1].num & 31u)))) {
             fail(c, "token %u: relative or def-backed matrix operands are not supported", idx);
             return -1;
         }
@@ -1588,10 +1683,9 @@ static int emit_range(ctx_t *c, const uint32_t *tokens, uint32_t start, uint32_t
         if (predicated) {
             uint32_t pidx = predicate_token_index(c, tokens, i, &info);
             operand_t pred = parse_operand(tokens[pidx], 0);
-            if (pred.type != D3DSPR_PREDICATE) {
-                fail(c, "token %u: predicate operand is not a predicate register", i);
-                return -1;
-            }
+            /* The reference reads the predicate operand's .x regardless of its
+             * register type, so do not insist on a D3DSPR_PREDICATE token here;
+             * a desynchronised or unusual stream must stay aligned, not abort. */
             char cond[128];
             if (src_expr(c, &pred, cond, sizeof(cond)) != 0) return -1;
             stmts(&t, "    if (bool((%s).x)) {\n", cond);
@@ -1749,7 +1843,7 @@ int d3d9_translate_shader_to_msl(const uint32_t *tokens,
         if (c.ps) sb(&c.out, "    s.t[%d] = in.uv%d;\n", i, i);
         else      sb(&c.out, "    s.t[%d] = float4(0.0f);\n", i);
     }
-    sb(&c.out, "    for (int i = 0; i < 8; ++i) s.oT[i] = float4(0.0f);\n"
+    sb(&c.out, "    for (int i = 0; i < 16; ++i) s.oT[i] = float4(0.0f);\n"
                "    for (int i = 0; i < 4; ++i) s.oC[i] = float4(0.0f);\n"
                "    for (int i = 0; i < 2; ++i) s.oD[i] = float4(0.0f);\n"
                "    for (int i = 0; i < 4; ++i) s.p[i] = bool4(false);\n"

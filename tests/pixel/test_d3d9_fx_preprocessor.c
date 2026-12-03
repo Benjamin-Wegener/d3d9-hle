@@ -158,6 +158,6 @@ int main(void) {
         ok("error message has file and line 2", strstr(msg, "effect.fx(2") != NULL);
     }
 
-    printf(fails == 0 ? "test_d3d9_fx_praeprozessor: OK\n" : "test_d3d9_fx_praeprozessor: FAILED\n");
+    printf(fails == 0 ? "test_d3d9_fx_preprocessor: OK\n" : "test_d3d9_fx_preprocessor: FAILED\n");
     return fails != 0;
 }

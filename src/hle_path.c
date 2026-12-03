@@ -31,6 +31,7 @@
 #include <unistd.h>
 #include <sys/stat.h>
 #include "win32hle.h"
+#include "hle_path.h"
 
 static char *g_drive[26];
 
@@ -243,12 +244,180 @@ int hle_overlay_of(const char *host, char *out, size_t n) {
     return exists;
 }
 
+/* ---- the game's data root ----
+ *
+ * Saved games, configuration and temp files must not be written into the
+ * game's own (often read-only) folder. All standard folders are therefore
+ * Windows-shaped guest paths below one host directory, the data root. The
+ * root is derived from the game's own executable so two games cannot share
+ * it; PCRECOMP_DATA overrides it wholesale. Only public platform APIs are
+ * used: getenv, the exe path, mkdir, and the directory cache above. */
+static const char *const g_data_guest[HLE_DATA_COUNT] = {
+    "C:\\Users\\Player",                       /* HLE_DATA_PROFILE */
+    "C:\\Users\\Player\\AppData\\Roaming",     /* HLE_DATA_ROAMING */
+    "C:\\Users\\Player\\AppData\\Local",       /* HLE_DATA_LOCAL */
+    "C:\\Users\\Player\\Documents",            /* HLE_DATA_DOCUMENTS */
+    "C:\\ProgramData",                         /* HLE_DATA_PROGRAMDATA */
+    "C:\\Users\\Player\\AppData\\Local\\Temp\\" /* HLE_DATA_TEMP, with the Win32 trailing slash */
+};
+static const char *const g_data_sub[HLE_DATA_COUNT] = {
+    "", "AppData/Roaming", "AppData/Local", "Documents", "ProgramData", "Temp"
+};
+/* Longest first, so a deeper folder is not claimed by its parent. */
+static const int g_data_match[] = {
+    HLE_DATA_TEMP, HLE_DATA_ROAMING, HLE_DATA_LOCAL,
+    HLE_DATA_DOCUMENTS, HLE_DATA_PROGRAMDATA, HLE_DATA_PROFILE
+};
+
+static void data_mkdir_p(const char *path) {
+    char buf[1400];
+    size_t l = strlen(path);
+    if (l >= sizeof buf) return;
+    memcpy(buf, path, l + 1);
+    for (char *s = buf + (buf[0] == '/' ? 1 : 0); *s; s++) {
+        if (*s == '/') { *s = 0; mkdir(buf, 0755); *s = '/'; }
+    }
+    mkdir(buf, 0755);
+}
+
+static void data_mkdir_parents(const char *path) {
+    char buf[1400];
+    size_t l = strlen(path);
+    if (l >= sizeof buf) return;
+    memcpy(buf, path, l + 1);
+    char *last = strrchr(buf, '/');
+    if (last && last > buf) *last = 0, data_mkdir_p(buf);
+}
+
+int hle_data_root(char *out, size_t n) {
+    static char root[1400];
+    static int done;
+    if (!out || !n) return 0;
+    if (!done) {
+        const char *override = getenv("PCRECOMP_DATA");
+        if (override && *override) {
+            if (override[0] == '/') snprintf(root, sizeof root, "%s", override);
+            else {
+                char cwd[1024];
+                if (!getcwd(cwd, sizeof cwd)) return 0;
+                snprintf(root, sizeof root, "%s/%s", cwd, override);
+            }
+        } else {
+            char exe[4096];
+#ifndef __APPLE__
+            char fallback[1200];
+#endif
+            const char *h = getenv("HOME");
+            uint32_t hash = 2166136261u;             /* FNV-1a, 32 bit */
+            if (!h || !hle_exe_path(exe, sizeof exe)) return 0;
+            for (const unsigned char *p = (const unsigned char *)exe; *p; p++)
+                hash = (hash ^ *p) * 16777619u;
+#ifdef __APPLE__
+            snprintf(root, sizeof root, "%s/Library/Application Support/pcrecomp/%08x", h, hash);
+#else
+            const char *xdg = getenv("XDG_DATA_HOME");
+            if (xdg && *xdg) snprintf(fallback, sizeof fallback, "%s", xdg);
+            else snprintf(fallback, sizeof fallback, "%s/.local/share", h);
+            snprintf(root, sizeof root, "%s/pcrecomp/%08x", fallback, hash);
+#endif
+        }
+        char norm[1400];
+        if (!normalize_absolute(root, norm, sizeof norm)) return 0;
+        snprintf(root, sizeof root, "%s", norm);
+        size_t l = strlen(root);
+        while (l > 1 && root[l - 1] == '/') root[--l] = 0;
+        data_mkdir_p(root);
+        hle_path_changed();                          /* the root may be new */
+        done = 1;
+    }
+    size_t l = strlen(root);
+    if (l + 1 > n) return 0;
+    memcpy(out, root, l + 1);
+    return 1;
+}
+
+const char *hle_data_guest_path(int id) {
+    return id >= 0 && id < HLE_DATA_COUNT ? g_data_guest[id] : NULL;
+}
+
+int hle_data_guest_path_copy(int id, char *out, size_t n) {
+    const char *p = hle_data_guest_path(id);
+    size_t l;
+    if (!p || !out || !n || (l = strlen(p)) + 1 > n) return 0;
+    memcpy(out, p, l + 1);
+    return (int)l;
+}
+
+int hle_data_ensure_dir(int id) {
+    char guest[600], host[1400];
+    if (hle_data_guest_path_copy(id, guest, sizeof guest) <= 0) return 0;
+    if (hle_data_host_path(guest, host, sizeof host) < 0) return 0;
+    data_mkdir_p(host);
+    hle_path_changed();                    /* the directory cache saw it absent */
+    return cached_stat(host, NULL);
+}
+
+int hle_data_host_path(const char *guest, char *out, size_t n) {
+    char root[1400], base[1400];
+    out[0] = 0;
+    if (!guest || !n || !hle_data_root(root, sizeof root)) return -1;
+    for (size_t i = 0; i < sizeof g_data_match / sizeof g_data_match[0]; i++) {
+        int id = g_data_match[i];
+        const char *pre = g_data_guest[id];
+        size_t l = strlen(pre), sl = strlen(g_data_sub[id]);
+        while (l && (pre[l - 1] == '\\' || pre[l - 1] == '/')) l--; /* Win32 trailing slash */
+        if (strncasecmp(guest, pre, l)) continue;
+        if (guest[l] && guest[l] != '\\' && guest[l] != '/') continue;
+        snprintf(base, sizeof base, "%s%s%s", root, sl ? "/" : "", g_data_sub[id]);
+        const char *p = guest + l;
+        while (*p == '\\' || *p == '/') p++;
+        while (*p) {
+            const char *e = p;
+            while (*e && *e != '\\' && *e != '/') e++;
+            size_t cl = (size_t)(e - p);
+            if (cl == 2 && p[0] == '.' && p[1] == '.') { out[0] = 0; return -1; }
+            if (cl && !(cl == 1 && p[0] == '.')) join_component(base, sizeof base, root, p, cl);
+            p = e;
+            while (*p == '\\' || *p == '/') p++;
+        }
+        snprintf(out, n, "%s", base);
+        return cached_stat(out, NULL);
+    }
+    return -1;
+}
+
+void hle_data_overlay_init(void) {
+    static int done;
+    const char *on;
+    char root[1400];
+    const char *game;
+    if (done) return;
+    on = getenv("PCRECOMP_REDIRECT_WRITES");
+    if (!on || (strcasecmp(on, "1") && strcasecmp(on, "yes") && strcasecmp(on, "true"))) {
+        done = 1;
+        return;
+    }
+    if (g_overlay) { done = 1; return; }
+    if (!hle_data_root(root, sizeof root)) return;
+    game = drive_root(2);                            /* C:, the game's drive */
+    if (!game || !*game) return;                     /* the host may set it later */
+    hle_set_overlay(game, root);                     /* both are real directories */
+    done = 1;
+}
+
 /* The path a write to guest should go to: the overlay's copy when the file is
  * the game's (its directories made; with keep, the game's file copied there
  * first, so a write into the middle of it keeps the rest). */
 int hle_host_path_for_write(const char *guest, char *out, size_t n, int keep) {
     int exists = hle_host_path(guest, out, n);
-    char ov[1024];
+    char ov[1024], data[1400];
+    if (hle_data_host_path(guest, data, sizeof data) >= 0) {
+        data_mkdir_parents(data);
+        exists = cached_stat(data, NULL);
+        snprintf(out, n, "%s", data);
+        hle_path_changed();
+        return exists;
+    }
     if (hle_overlay_of(out, ov, sizeof ov) < 0) return exists;
     for (char *s = ov + strlen(g_overlay); *s && (s = strchr(s + 1, '/')); ) {   /* mkdir -p its directory */
         *s = 0;
@@ -291,6 +460,9 @@ int hle_host_path_base(const char *guest, char *out, size_t n) { return host_pat
 static int host_path_plain(const char *guest, char *out, size_t n) {
     out[0] = 0;
     if (!guest) return 0;
+    hle_data_overlay_init();
+    int data = hle_data_host_path(guest, out, n);
+    if (data >= 0) return data;
     const char *p = guest;
     const char *anchor = NULL;
     if (((p[0] | 0x20) >= 'a' && (p[0] | 0x20) <= 'z') && p[1] == ':') {

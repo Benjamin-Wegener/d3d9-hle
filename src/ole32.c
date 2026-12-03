@@ -95,6 +95,30 @@ static uint32_t vcall(uint32_t obj, int slot, int nargs, const uint32_t *args) {
     return hle_call_guest(MEM32(MEM32(obj) + 4u * (uint32_t)slot), nargs + 1, a);
 }
 
+/* Log each unknown CLSID once: a program often calls CoCreateInstance
+ * with the same unregistered class (e.g. Game Explorer). The
+ * error stays REGDB_E_CLASSNOTREG every time (public: CoCreateInstance
+ * returns REGDB_E_CLASSNOTREG when CLSID is not registered). */
+#define MAX_LOGGED_UNKNOWN_CLSIDS 64
+static uint8_t g_logged_unknown_clsids[MAX_LOGGED_UNKNOWN_CLSIDS][16];
+static int g_n_logged_unknown_clsids;
+static int g_logged_unknown_null_clsid;
+
+static int unknown_clsid_already_logged(const uint8_t *clsid) {
+    if (!clsid) {
+        if (g_logged_unknown_null_clsid) return 1;
+        g_logged_unknown_null_clsid = 1;
+        return 0;
+    }
+    for (int i = 0; i < g_n_logged_unknown_clsids; i++)
+        if (!memcmp(g_logged_unknown_clsids[i], clsid, 16)) return 1;
+    if (g_n_logged_unknown_clsids < MAX_LOGGED_UNKNOWN_CLSIDS) {
+        memcpy(g_logged_unknown_clsids[g_n_logged_unknown_clsids++], clsid, 16);
+        return 0;
+    }
+    return 1; /* cache full: no spam, the returned error stays correct. */
+}
+
 static void o_CoCreateInstance(void) {                   /* (clsid, outer, ctx, iid, &out) */
     const uint8_t *clsid = (const uint8_t *)APTR(0);
     char s[40];
@@ -114,8 +138,10 @@ static void o_CoCreateInstance(void) {                   /* (clsid, outer, ctx, 
             vcall(f, 2, 0, NULL);                                           /* Release */
             RET(hr, 5);
         }
-    if (clsid) hle_guid_string(clsid, s);
-    fprintf(stderr, "[ole32] CoCreateInstance(%s): no such class on this host\n", clsid ? s : "(null)");
+    if (!unknown_clsid_already_logged(clsid)) {
+        if (clsid) hle_guid_string(clsid, s);
+        fprintf(stderr, "[ole32] CoCreateInstance(%s): no such class on this host\n", clsid ? s : "(null)");
+    }
     RET(REGDB_E_CLASSNOTREG, 5);
 }
 static void o_OleInitialize(void)   { RET(S_OK, 1); }
@@ -336,6 +362,88 @@ static void o_CreateStreamOnHGlobal(void) { /* (hglobal, deleteOnRelease, &strea
     st->del = del ? hg : 0;
     MEM32(out) = obj;
     RET(S_OK, 3);
+}
+
+/* ---- Game Explorer (CLSID_GameExplorer {9A5EA990-3034-4D6F-9128-01F3C61022BC},
+ * gameux.dll, Vista+). A game CoCreateInstance's it to register itself in the
+ * shell's Game Explorer. Public sources: the CLSID/IID and the IGameExplorer
+ * vtable order (IUnknown + AddGame/RemoveGame/UpdateGame/VerifyAccess) are
+ * documented in the public DirectX/Game-Explorer headers and the NSIS COM.nsh
+ * (CLSID_GameExplorer, IID_IGameExplorer). We do not implement the shell
+ * integration: the object is created so CoCreateInstance succeeds, and the
+ * methods return E_NOTIMPL (documented) with a log line instead of crashing. */
+static uint32_t g_vt_gameexplorer;
+static void ge_QueryInterface(void) { hle_com_QueryInterface(); }
+static void ge_AddRef(void)         { hle_com_AddRef(); }
+static void ge_Release(void) {
+    uint32_t self = A32(0), n = --MEM32(self + 4);
+    if (!n) hle_com_free(self);
+    RET(n, 1);
+}
+static void gen_guid(uint8_t *g) {
+    FILE *f = fopen("/dev/urandom", "rb");
+    if (!f || fread(g, 1, 16, f) != 16) for (int i = 0; i < 16; i++) g[i] = (uint8_t)rand();
+    if (f) fclose(f);
+    g[7] = (uint8_t)((g[7] & 0x0F) | 0x40), g[8] = (uint8_t)((g[8] & 0x3F) | 0x80);
+}
+static int guid_is_null(const uint8_t *g) {
+    for (int i = 0; i < 16; i++) if (g[i]) return 0;
+    return 1;
+}
+/* AddGame(this, LPCWSTR pszGDF, LPCWSTR pszName, DWORD role, GUID *pguid):
+ * no Game Explorer exists, so it is a no-op that returns S_OK; if the caller
+ * passed GUID_NULL it gets a fresh GUID back (documented in/out behaviour). */
+static void ge_AddGame(void) {
+    uint32_t pguid = A32(4);
+    if (pguid) {
+        uint8_t *g = (uint8_t *)hle_ptr(pguid);
+        if (guid_is_null(g)) gen_guid(g);
+    }
+    fprintf(stderr, "[ole32] IGameExplorer::AddGame (no Game Explorer on host; S_OK)\n");
+    RET(S_OK, 5);
+}
+/* RemoveGame(this, REFGUID guid): no-op, S_OK. */
+static void ge_RemoveGame(void) {
+    fprintf(stderr, "[ole32] IGameExplorer::RemoveGame (no Game Explorer on host; S_OK)\n");
+    RET(S_OK, 2);
+}
+/* UpdateGame(this, REFGUID guid): no-op, S_OK. */
+static void ge_UpdateGame(void) {
+    fprintf(stderr, "[ole32] IGameExplorer::UpdateGame (no Game Explorer on host; S_OK)\n");
+    RET(S_OK, 2);
+}
+/* VerifyAccess(this, BSTR bstrGDF, BOOL *pfHasAccess): without parental
+ * controls (no Windows parental controls on this host) Windows grants access:
+ * S_OK and *pfHasAccess = TRUE. NULL pointer -> E_INVALIDARG (documented). */
+static void ge_VerifyAccess(void) {
+    uint32_t pf = A32(2);
+    if (!pf) { RET(0x80070057u /* E_INVALIDARG */, 3); return; }
+    MEM32(pf) = 1;                          /* TRUE */
+    fprintf(stderr, "[ole32] IGameExplorer::VerifyAccess: no parental controls on host -> TRUE\n");
+    RET(S_OK, 3);
+}
+static const win32hle_shim gameexplorer_methods[] = {
+    { "IGameExplorer::QueryInterface", ge_QueryInterface },
+    { "IGameExplorer::AddRef",         ge_AddRef },
+    { "IGameExplorer::Release",        ge_Release },
+    { "IGameExplorer::AddGame",        ge_AddGame },
+    { "IGameExplorer::RemoveGame",     ge_RemoveGame },
+    { "IGameExplorer::UpdateGame",     ge_UpdateGame },
+    { "IGameExplorer::VerifyAccess",   ge_VerifyAccess },
+    { NULL, NULL }
+};
+static uint32_t gameexplorer_create(const uint8_t *iid, uint32_t *out) {
+    (void)iid;                              /* QI on the object handles the iid */
+    if (!g_vt_gameexplorer) g_vt_gameexplorer = hle_com_vtable(gameexplorer_methods);
+    uint32_t obj = hle_com_new(g_vt_gameexplorer, 8);
+    if (!obj) { if (out) *out = 0; return 0x8007000Eu /* E_OUTOFMEMORY */; }
+    if (out) *out = obj;
+    return S_OK;
+}
+__attribute__((constructor)) static void register_gameexplorer_class(void) {
+    static const uint8_t clsid[16] = { 0x90,0xA9,0x5E,0x9A,0x34,0x30,0x6F,0x4D,
+                                       0x91,0x28,0x01,0xF3,0xC6,0x10,0x22,0xBC };
+    hle_com_register_class(clsid, gameexplorer_create);
 }
 
 const win32hle_shim win32hle_ole32[] = {

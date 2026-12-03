@@ -20,6 +20,8 @@
 #include <unistd.h>
 #include <pthread.h>
 #include "win32hle.h"
+#include "hle_path.h"
+#include "hle_synctrace.h"
 
 #define ERROR_INSUFFICIENT_BUFFER  122u
 #define ERROR_CALL_NOT_IMPLEMENTED 120u
@@ -32,7 +34,7 @@
 /* A thread's handle object: how many ResumeThreads it still waits for
  * (CREATE_SUSPENDED), and once it has ended, its exit code, so a wait on the
  * handle returns. Never freed: CloseHandle can come while it still runs. */
-struct thread_arg { uint32_t start, param, tid; volatile int suspend, done; uint32_t code; };
+struct thread_arg { uint32_t start, param, tid, h; volatile int suspend, done; uint32_t code; };
 static __thread struct thread_arg *t_self;
 static void *thread_trampoline(void *p) {
     struct thread_arg *a = (struct thread_arg *)p;
@@ -42,17 +44,30 @@ static void *thread_trampoline(void *p) {
     uint32_t args[1] = { a->param };
     a->code = hle_call_guest(a->start, 1, args);
     a->done = 1;
+    hle_wait_signal();                               /* wake waiters on the thread handle */
+    SYNCTRACE("thread-end h=0x%x tid=%u code=%u\n", a->h, a->tid, a->code);
     return NULL;
+}
+static int k_crt_trace_on(void) {
+    const char *v = getenv("HLE_WAITTRACE");
+    if (v && v[0] && v[0] != '0') return 1;
+    v = getenv("HLE_TRACE");
+    return v && v[0] && v[0] != '0';
 }
 static void k_CreateThread(void) {             /* (sa, stack, start, param, flags, &tid) */
     struct thread_arg *a = (struct thread_arg *)calloc(1, sizeof *a);
     a->start = A32(2); a->param = A32(3); a->suspend = (A32(4) & 4) != 0;   /* CREATE_SUSPENDED */
     a->tid = hle_thread_id_new();
     uint32_t h = hle_handle_alloc(HLE_H_THREAD, a);
+    a->h = h;
     pthread_t t;
     if (!h || pthread_create(&t, NULL, thread_trampoline, a) != 0) { if (h) hle_handle_close(h); free(a); RET(0, 6); }
     pthread_detach(t);
     uint32_t ptid = A32(5); if (ptid) MEM32(ptid) = a->tid;
+    SYNCTRACE("thread-create h=0x%x tid=%u start=0x%x suspend=%d caller=%u\n",
+              h, a->tid, a->start, a->suspend, hle_thread_id());
+    if (k_crt_trace_on())
+        fprintf(stderr, "[win32hle] CreateThread(start=0x%08x) -> h=0x%08x tid=%u\n", a->start, h, a->tid);
     RET(h, 6);
 }
 static void k_ResumeThread(void) {
@@ -66,6 +81,7 @@ static void k_ResumeThread(void) {
  * will never hand it back), then the thread ends where it stands. */
 static void k_ExitThread(void) {
     if (t_self) t_self->code = A32(0), t_self->done = 1;
+    hle_wait_signal();                               /* wake waiters on the thread handle */
     hle_block_begin();
     pthread_exit(NULL);
 }
@@ -83,11 +99,26 @@ static void k_GetThreadPriority(void) { RET(0, 1); }
 static void k_GetCurrentThread(void)  { RET(0xFFFFFFFEu, 0); }
 
 /* --- standard handles --- */
-static void k_GetStdHandle(void) {                 /* (nStdHandle) -10..-12 */
-    uint32_t n = A32(0);
-    RET(n == 0xFFFFFFF6u ? 0x11u : n == 0xFFFFFFF5u ? 0x12u : 0x13u, 1); /* IN/OUT/ERR */
+/* STD_INPUT/OUTPUT/ERROR_HANDLE are -10/-11/-12. The HLE standard handles
+ * are 0x11/0x12/0x13; SetStdHandle really replaces them, GetStdHandle really
+ * reads them back. An unknown pseudo-handle is rejected, not answered 0x13. */
+static uint32_t g_std_handle[3] = { 0x11u, 0x12u, 0x13u };
+static int std_handle_index(uint32_t n) {
+    return n == 0xFFFFFFF6u ? 0 : n == 0xFFFFFFF5u ? 1 : n == 0xFFFFFFF4u ? 2 : -1;
 }
-static void k_SetStdHandle(void) { RET(1, 2); }
+static void k_GetStdHandle(void) {                 /* (nStdHandle) -10..-12 */
+    int i = std_handle_index(A32(0));
+    RET(i >= 0 ? g_std_handle[i] : 0u, 1);
+}
+static void k_SetStdHandle(void) {                 /* (nStdHandle, handle) -> BOOL */
+    int i = std_handle_index(A32(0));
+    if (i < 0) {
+        fprintf(stderr, "[win32hle] SetStdHandle: unknown pseudo-handle 0x%08X\n", A32(0));
+        RET(0u, 2);
+    }
+    g_std_handle[i] = A32(1);
+    RET(1u, 2);
+}
 static void k_SetHandleCount(void){ RET(A32(0), 1); }
 
 /* --- codepages --- */
@@ -354,14 +385,48 @@ static void k_GetTimeFormatA(void) { date_or_time(1); }
 #define ENV_SIZE 4096u
 static char *env_block(void) {
     static char *env;
-    static const char init[] = "PATH=C:\\WINDOWS\\SYSTEM32;C:\\WINDOWS\0WINDIR=C:\\WINDOWS\0\0";
-    if (!env) env = (char *)hle_alloc(ENV_SIZE), memcpy(env, init, sizeof init);
+    if (!env) {
+        char profile[600], appdata[600], local[600], programdata[600], temp[600];
+        env = (char *)hle_alloc(ENV_SIZE);
+        if (!env) return NULL;
+        hle_data_guest_path_copy(HLE_DATA_PROFILE, profile, sizeof profile);
+        hle_data_guest_path_copy(HLE_DATA_ROAMING, appdata, sizeof appdata);
+        hle_data_guest_path_copy(HLE_DATA_LOCAL, local, sizeof local);
+        hle_data_guest_path_copy(HLE_DATA_PROGRAMDATA, programdata, sizeof programdata);
+        hle_data_guest_path_copy(HLE_DATA_TEMP, temp, sizeof temp);
+        char *p = env, *end = env + ENV_SIZE - 1;
+#define ENV_ADD(n, v) do {                                                    \
+        size_t _k = (size_t)snprintf(p, (size_t)(end - p), "%s=%s", (n), (v)); \
+        if (_k >= (size_t)(end - p)) { *p = 0; return env; }                  \
+        p += _k + 1;                                                          \
+    } while (0)
+        ENV_ADD("PATH", "C:\\WINDOWS\\SYSTEM32;C:\\WINDOWS");
+        ENV_ADD("WINDIR", "C:\\WINDOWS");
+        ENV_ADD("USERPROFILE", profile);
+        ENV_ADD("APPDATA", appdata);
+        ENV_ADD("LOCALAPPDATA", local);
+        ENV_ADD("HOMEPATH", "\\Users\\Player");
+        ENV_ADD("ALLUSERSPROFILE", programdata);
+        ENV_ADD("TEMP", temp);
+        ENV_ADD("TMP", temp);
+        ENV_ADD("USERNAME", "player");
+#undef ENV_ADD
+        *p = 0;
+    }
     return env;
 }
 #define g_env (env_block())
 static size_t env_len(void) { size_t k = 0; while (g_env[k]) k += strlen(g_env + k) + 1; return k + 1; }
 static void k_GetEnvironmentStrings(void)   { RETP(g_env, 0); }
-static void k_GetEnvironmentStringsW(void)  { hle_set_last_error(ERROR_CALL_NOT_IMPLEMENTED); RET(0, 0); }
+static uint16_t to_wide(uint8_t c);          /* defined with the other CP1252 helpers below */
+static void k_GetEnvironmentStringsW(void) {
+    const char *src = env_block();
+    size_t n = src ? env_len() : 0;
+    uint16_t *dst = n ? (uint16_t *)hle_alloc((uint32_t)(n * 2)) : NULL;
+    if (!dst) { hle_set_last_error(ERROR_INSUFFICIENT_BUFFER); RET(0, 0); }
+    for (size_t i = 0; i < n; i++) dst[i] = to_wide((uint8_t)src[i]);
+    RETP(dst, 0);
+}
 static void k_FreeEnvironmentStringsA(void) { RET(1, 1); }
 static void k_FreeEnvironmentStringsW(void) { RET(1, 1); }
 static void k_GetEnvironmentVariableA(void) {      /* (name, buf, n) */
@@ -472,7 +537,17 @@ static void k_GetTempFileNameA(void) {                   /* (dir, prefix, unique
 static void k_GetLogicalDrives(void){ RET(0x4u | (1u << 25), 0); } /* C: and Z: */
 static void k_GetWindowsDirectoryA(void) { snprintf(ASTR(0), A32(1), "C:\\WINDOWS"); RET(10, 2); }
 static void k_GetSystemDirectoryA(void)  { snprintf(ASTR(0), A32(1), "C:\\WINDOWS\\SYSTEM32"); RET(19, 2); }
-static void k_GetTempPathA(void) { snprintf(ASTR(1), A32(0), "C:\\WINDOWS\\TEMP\\"); RET(16, 2); }
+static void k_GetTempPathA(void) {                       /* (nBufferLength, lpBuffer) */
+    char path[600];
+    int len = hle_data_guest_path_copy(HLE_DATA_TEMP, path, sizeof path);
+    if (!len) { hle_set_last_error(ERROR_INSUFFICIENT_BUFFER); RET(0, 2); }
+    if (A32(0) <= (uint32_t)len) {                       /* Win32 reports size incl. NUL */
+        hle_set_last_error(ERROR_INSUFFICIENT_BUFFER);
+        RET((uint32_t)len + 1, 2);
+    }
+    memcpy(ASTR(1), path, (size_t)len + 1);
+    RET((uint32_t)len, 2);
+}
 static void k_GetComputerNameA(void) { if (A32(1) && MEM32(A32(1)) > 5) { strcpy(ASTR(0), "HLEPC"); MEM32(A32(1)) = 5; RET(1, 2); } RET(0, 2); }
 
 /* --- SEH / error hooks: the startup installs these --- */

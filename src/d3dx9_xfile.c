@@ -329,7 +329,7 @@ static int parse_mesh(xcur *c, meshdata *m) {
             if (!parse_mesh_material_list(c, m)) return 0;
         } else if (isalpha((unsigned char)tok[0])) {
             *c = save;
-            /* other nested objects (VertexDuplicationIndices, etc.) - unsupported for now: skip? task says "anderes meldet Fehler" */
+            /* other nested objects (VertexDuplicationIndices, etc.) - unsupported for now: skip? anything else should report an error */
             /* but some benign nested objects exist; task is strict. Skip only known-irrelevant? Better be strict for unknown. */
             /* Try to skip - if it's an unknown template data, fail. */
             /* We'll be strict: unknown nested object in Mesh is an error. */

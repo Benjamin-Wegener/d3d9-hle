@@ -67,6 +67,6 @@ int main(void) {
     hle_call_guest(MEM32(bvt + 4u * 2u), 1, (uint32_t[]){ buf });  /* Release buffer */
     hle_call_guest(MEM32(vt + 4u * 2u), 1, (uint32_t[]){ comp });  /* Release compiler */
 
-    printf(fails == 0 ? "test_d3d9_fx_absturz: OK\n" : "test_d3d9_fx_absturz: FAILED\n");
+    printf(fails == 0 ? "test_d3d9_fx_crash: OK\n" : "test_d3d9_fx_crash: FAILED\n");
     return fails != 0;
 }

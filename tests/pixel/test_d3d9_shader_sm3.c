@@ -8,8 +8,7 @@
  * 3. loop with aL relative constant index c[aL + n]
  * 4. predicates: SETP plus a predicated MOV
  * 5. breakc inside a loop
- * Features not covered by this file (e.g. texldl, texldd, dsx/dsy) are listed
- * in berichte/shader-sm3.md and are NOT claimed as tested here.
+ * Features not covered by this file (e.g. texldl, texldd, dsx/dsy) are NOT claimed as tested here.
  */
 #include "test_d3d9_common.h"
 
@@ -399,7 +398,7 @@ int main(void) {
             printf("    got 0x%08X\n", pixels[16*W+16]);
     }
 
-    /* Test 8: defb b0 + if b0. Unabhaengig: b0=TRUE -> gruener Zweig. */
+    /* Test 8: defb b0 + if b0. Independently: b0=TRUE -> gruener Zweig. */
     {
         uint32_t ps_tokens[] = {
             0xFFFF0300u,
@@ -482,7 +481,7 @@ int main(void) {
     }
 
     /* Test 11: sincos (SM3 PS form, 1 src). sincos r0, c0.x -> r0.x=cos, r0.y=sin.
-     * c0.x=0 => cos=1. Unabhaengig: oC0.rgb=r0.xxx=(1,1,1), oC0.a=1 -> weiss. */
+     * c0.x=0 => cos=1. Independently: oC0.rgb=r0.xxx=(1,1,1), oC0.a=1 -> white. */
     {
         uint32_t ps_tokens[] = {
             0xFFFF0300u,
@@ -528,9 +527,9 @@ int main(void) {
         if (!(rr == 0xCCu || rr == 0xCDu)) printf("    got 0x%08X\n", pixels[16*W+16]);
     }
 
-    /* --- Flusssteuerung: alle Vergleiche, Aufrufe, Praedikate, Verschachtelung ---
-     * Sollwerte kommen aus der oeffentlichen D3D9-Semantik (Vergleichsergebnis
-     * und Anzahl der Schleifendurchlaeufe), nicht aus dem Uebersetzer. */
+    /* --- Flow control: all comparisons, calls, predicates, nesting ---
+      * Expected values follow public D3D9 semantics (comparison result
+      * and number of loop iterations), not the translator. */
     {
         struct { uint32_t mode; float limit, step, want; const char *name; } bc[] = {
             { SM3_CMP_GT, 0.45f, 0.2f, 0.6f, "breakc_gt" },

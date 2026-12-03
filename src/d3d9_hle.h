@@ -26,6 +26,12 @@
 #define D3DERR_NOTFOUND                     0x88760866u   /* MAKE_D3DHRESULT(2150) */
 #define D3DERR_MOREDATA                     0x88760867u   /* MAKE_D3DHRESULT(2151) */
 
+/* Direct3D SDK version (must match the value passed to Direct3DCreate9). */
+#define D3D_SDK_VERSION                     32u
+
+/* GetAdapterIdentifier Flags */
+#define D3DENUM_WHQL_LEVEL                  0x00000001u
+
 /* D3D9 device operational states (IDirect3DDevice9::TestCooperativeLevel).
  * A device is operational (OK), lost (LOST) or in the not-reset state (NOT_RESET)
  * after a failed Reset; the methods report and recover through these states. */
@@ -65,6 +71,12 @@
 
 /* D3DADAPTER */
 #define D3DADAPTER_DEFAULT                  0u
+
+/* D3DBACKBUFFER_TYPE (public d3d9types.h). Only MONO is supported; the HLE
+ * has no stereo (LEFT/RIGHT) back buffers. */
+#define D3DBACKBUFFER_TYPE_MONO             0u
+#define D3DBACKBUFFER_TYPE_LEFT             1u
+#define D3DBACKBUFFER_TYPE_RIGHT            2u
 
 /* Behavior flags */
 #define D3DCREATE_FPU_PRESERVE              0x00000002u
@@ -120,6 +132,7 @@
 #define D3DFMT_D32_LOCKABLE                 84u
 #define D3DFMT_S8_LOCKABLE                  85u
 #define D3DFMT_L16                          81u
+#define D3DFMT_MULTI2_ARGB8                 44u
 #define D3DFMT_VERTEXDATA                   100u
 #define D3DFMT_INDEX16                      101u
 #define D3DFMT_INDEX32                      102u
@@ -235,6 +248,14 @@
 #define D3DRS_SRCBLENDALPHA           207u
 #define D3DRS_DESTBLENDALPHA          208u
 #define D3DRS_BLENDOPALPHA            209u
+#define D3DRS_FILLMODE                 8u
+#define D3DRS_SHADEMODE                9u
+#define D3DRS_LASTPIXEL               16u
+#define D3DRS_TEXTUREFACTOR           60u
+#define D3DRS_CLIPPING               136u
+#define D3DRS_MULTISAMPLEMASK        162u
+#define D3DRS_BLENDFACTOR            193u
+#define D3DRS_SRGBWRITEENABLE        194u
 #define D3DRS_ALPHATESTENABLE 15u
 #define D3DRS_ALPHAFUNC       25u
 #define D3DRS_ALPHAREF        24u
@@ -633,6 +654,9 @@ typedef struct {
                                uint32_t ccw_pass);
     void  (*set_vsync)(int enabled);     /* CAMetalLayer displaySyncEnabled */
     void  (*set_blend_op)(uint32_t op);  /* D3DRS_BLENDOP, D3DBLENDOP_* */
+    /* Appended last: older positional initializers keep working, mocks that
+     * do not set it get NULL. D3DRS_BLENDFACTOR as packed D3DCOLOR (ARGB). */
+    void  (*set_blend_color)(uint32_t argb);
 } d3d9_gpu_ops_t;
 
 extern const d3d9_gpu_ops_t *hle_d3d9_gpu;

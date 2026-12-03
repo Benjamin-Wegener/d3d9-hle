@@ -62,6 +62,12 @@ int main(void) {
 
     /* Enable Lighting */
     call("IDirect3DDevice9::SetRenderState", 3, (uint32_t[]){ dev, 137 /* D3DRS_LIGHTING */, 1 });
+    /* This test targets the material path with a fixed viewer: select it
+     * explicitly instead of relying on device defaults (public defaults are
+     * COLORVERTEX=TRUE with COLOR1/COLOR2 sources and LOCALVIEWER=TRUE). */
+    call("IDirect3DDevice9::SetRenderState", 3, (uint32_t[]){ dev, 145 /* D3DRS_DIFFUSEMATERIALSOURCE */, 0 });
+    call("IDirect3DDevice9::SetRenderState", 3, (uint32_t[]){ dev, 146 /* D3DRS_SPECULARMATERIALSOURCE */, 0 });
+    call("IDirect3DDevice9::SetRenderState", 3, (uint32_t[]){ dev, 142 /* D3DRS_LOCALVIEWER */, 0 });
 
     /* Material: Diffuse (0.5, 0.5, 0.5, 1.0), Ambient (0.2, 0.2, 0.2, 1.0) */
     D3DMATERIAL9 mat;

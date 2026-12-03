@@ -1,31 +1,31 @@
 /*
  * test_d3d9_sampler_address.c - Real Metal pixel test for D3D9 sampler
  * address modes (D3DTADDRESS_WRAP/MIRROR/CLAMP/BORDER/MIRRORONCE) with
- * texture coordinates outside [0,1] and BORDER mit Border-Farbe.
+ * texture coordinates outside [0,1] and BORDER with a border colour.
  *
- * Eine 2x2-Textur (R/G/B/Y) wird hochgeladen, ein Quad deckt den Bildschirm
- * ab, alle Spitzen haben dieselbe (ausserhalb [0,1] liegende) UV. Mit
- * POINT-Filter wird exakt ein Texel abgeprobt. Die Mitte des Quads wird
- * gegen handgerechnete Sollwerte geprueft.
+  * A 2x2 texture (R/G/B/Y) is uploaded, one quad covers the screen, and all
+  * corners share the same UV (outside [0,1]). With the
+  * POINT filter exactly one texel is sampled. The centre of the quad is
+  * compared with hand-computed expected values.
  *
- * 2x2-Textur:
+  * 2x2 texture:
  *   (0,0)=R 0xFFFF0000  (1,0)=G 0xFF00FF00
  *   (0,1)=B 0xFF0000FF  (1,1)=Y 0xFFFFFF00
  *
- * u=-0.25, v=0.25 (Zeile 0):
+  * u=-0.25, v=0.25 (row 0):
  *   WRAP:     -0.25 -> 0.75 -> col 1 -> G
  *   MIRROR:   -0.25 -> 0.25 -> col 0 -> R
  *   CLAMP:    -0.25 -> 0.0  -> col 0 -> R
- *   BORDER:   transparent Schwarz (Metal kann keine arbitrary Custom-
- *             Border-Farbe; sd.borderColor wird gesetzt, ClampToZero
- *             liefert 0x00000000, Dokumentation im Code)
+  *   BORDER:   transparent black (Metal cannot do arbitrary custom
+  *             border colours; sd.borderColor is set, ClampToZero
+  *             returns 0x00000000, documented in the code)
  *   MIRRORONCE: -0.25 -> 0.25 -> col 0 -> R
  *
- * u=1.25, v=0.25 (Zeile 0):
+  * u=1.25, v=0.25 (row 0):
  *   WRAP:     1.25 -> 0.25 -> col 0 -> R
  *   MIRROR:   1.25 -> 0.75 -> col 1 -> G
  *   CLAMP:    1.25 -> 1.0  -> col 1 -> G
- *   BORDER:   transparent Schwarz (siehe oben)
+  *   BORDER:   transparent black (see above)
  *   MIRRORONCE: 1.25 -> 0.75 -> col 1 -> G
  */
 #define RECOMP_GENERATED_CODE
@@ -176,7 +176,7 @@ int main(void) {
     if (px != 0xFFFF0000u) printf("    got 0x%08X\n", px);
 
     px = draw_sample(dev, tex, 4, 0xFFFF00FFu, -0.25f, 0.25f);
-    ok("BORDER u=-0.25 -> transparent Schwarz (Metal kein custom border)", px == 0x00000000u);
+    ok("BORDER u=-0.25 -> transparent black (no custom border in Metal)", px == 0x00000000u);
     if (px != 0x00000000u) printf("    got 0x%08X\n", px);
 
     px = draw_sample(dev, tex, 5, 0xFFFFFFFFu, -0.25f, 0.25f);
@@ -197,7 +197,7 @@ int main(void) {
     if (px != 0xFF00FF00u) printf("    got 0x%08X\n", px);
 
     px = draw_sample(dev, tex, 4, 0xFFFF00FFu, 1.25f, 0.25f);
-    ok("BORDER u=1.25 -> transparent Schwarz (Metal kein custom border)", px == 0x00000000u);
+    ok("BORDER u=1.25 -> transparent black (no custom border in Metal)", px == 0x00000000u);
     if (px != 0x00000000u) printf("    got 0x%08X\n", px);
 
     px = draw_sample(dev, tex, 5, 0xFFFFFFFFu, 1.25f, 0.25f);
@@ -220,7 +220,7 @@ int main(void) {
     ok("1x1 WRAP u=2.5,v=2.5 -> red (only texel)", px == 0xFFFF0000u);
     if (px != 0xFFFF0000u) printf("    got 0x%08X\n", px);
 
-    /* Zurueck auf 2x2-Textur */
+    /* Back to the 2x2 texture */
     call("IDirect3DDevice9::SetTexture", 3, (uint32_t[]){ dev, 0, tex });
 
     call("IDirect3DTexture9::Release", 1, (uint32_t[]){ tex1 });

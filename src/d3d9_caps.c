@@ -9,8 +9,11 @@
 
 /* The one table both CheckDeviceFormat and CheckDepthStencilMatch use. Only
  * attachments d3d9_metal.m really creates are listed; see d3d9_caps.h. */
+/* D15S1/D24X4S4 are legacy 16-bit depth/stencil formats. Metal has no native
+ * equivalent, so they stay NOTAVAILABLE (honest, documented as wontfix). */
 static const d3d9_depth_format_t s_depth_formats[] = {
     { D3DFMT_D16,           D3D9_DEPTH_D16,     0u, 1u },
+    { D3DFMT_D16_LOCKABLE,  D3D9_DEPTH_D16,     0u, 1u },
     { D3DFMT_D24X8,         D3D9_DEPTH_D32F,    0u, 1u },
     { D3DFMT_D32,           D3D9_DEPTH_D32F,    0u, 1u },
     { D3DFMT_D32F_LOCKABLE, D3D9_DEPTH_D32F,    0u, 1u },
@@ -42,7 +45,10 @@ uint32_t d3d9_caps_check_format(uint32_t adapter_format, uint32_t usage,
                                 uint32_t res_type, uint32_t check_format)
 {
     const d3d9_depth_format_t *depth = d3d9_depth_format_lookup(check_format);
-    (void)adapter_format;
+
+    /* AdapterFormat must be a valid display format (X8R8G8B8 or A8R8G8B8). */
+    if (!colour_renderable(adapter_format))
+        return D3DERR_NOTAVAILABLE;
 
     if (usage & D3DUSAGE_DEPTHSTENCIL) {
         /* Depth-stencil cannot be combined with RENDERTARGET or QUERY_*. */
@@ -108,7 +114,7 @@ uint32_t d3d9_caps_check_depth_stencil(uint32_t adapter, uint32_t device_type,
 
 uint32_t d3d9_caps_mode_count(uint32_t format)
 {
-    if (!d3d9_format_is_supported(format)) return 0u;
+    if (!colour_renderable(format)) return 0u;
     return D3D9_CAPS_ADAPTER_MODES;
 }
 
@@ -119,11 +125,12 @@ uint32_t d3d9_caps_enum_mode(uint32_t format, uint32_t index, d3d9_caps_mode *ou
         { 640, 480 }, { 800, 600 }, { 1024, 768 }, { 1280, 720 }
     };
     if (!out || index >= D3D9_CAPS_ADAPTER_MODES) return D3DERR_INVALIDCALL;
-    if (!d3d9_format_is_supported(format)) return D3DERR_NOTAVAILABLE;
+    if (format == D3DFMT_UNKNOWN) return D3DERR_INVALIDCALL;
+    if (!colour_renderable(format)) return D3DERR_NOTAVAILABLE;
     out->Width = modes[index][0];
     out->Height = modes[index][1];
     out->RefreshRate = 60u;
-    out->Format = format ? format : D3DFMT_X8R8G8B8;
+    out->Format = format;
     return D3D_OK;
 }
 
@@ -174,13 +181,21 @@ void d3d9_caps_fill(D3DCAPS9 *c)
     c->SrcBlendCaps = D3D9_CAPS_BLEND_ZERO_TO_INVDESTCOLOR;
     c->DestBlendCaps = D3D9_CAPS_BLEND_ZERO_TO_INVDESTCOLOR;
 
-    /* The sampler descriptor is nearest/min and nearest/mag with clamp; no
-     * mipmaps are created, and cube textures use the same sampler state. */
+    /* Metal sampler supports point, linear, mipmap filtering, all 5 address
+     * modes, and up to 16x anisotropy. */
     c->TextureFilterCaps = D3D9_CAPS_TEXFILTER_MINFPOINT |
-                           D3D9_CAPS_TEXFILTER_MAGFPOINT;
+                           D3D9_CAPS_TEXFILTER_MAGFPOINT |
+                           D3D9_CAPS_TEXFILTER_MINFLINEAR |
+                           D3D9_CAPS_TEXFILTER_MAGFLINEAR |
+                           D3D9_CAPS_TEXFILTER_MIPFPOINT |
+                           D3D9_CAPS_TEXFILTER_MIPFLINEAR;
     c->CubeTextureFilterCaps = c->TextureFilterCaps;
-    c->TextureAddressCaps = D3D9_CAPS_ADDRESS_CLAMP;
-    c->MaxAnisotropy = 1;
+    c->TextureAddressCaps = D3D9_CAPS_ADDRESS_WRAP |
+                            D3D9_CAPS_ADDRESS_MIRROR |
+                            D3D9_CAPS_ADDRESS_CLAMP |
+                            D3D9_CAPS_ADDRESS_BORDER |
+                            D3D9_CAPS_ADDRESS_MIRRORONCE;
+    c->MaxAnisotropy = 16;
 
     /* 2D/cube textures with alpha and perspective-correct interpolation exist;
      * arbitrary dimensions are allowed, so POW2/SQUAREONLY are not advertised. */

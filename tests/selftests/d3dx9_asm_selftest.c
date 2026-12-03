@@ -224,7 +224,7 @@ int main(void) {
         {
             char m[16384], e[256];
             int rc = d3d9_translate_shader_to_msl(want, sizeof(want)/sizeof(want[0]), 0, m, sizeof(m), e, sizeof(e));
-            ok("vs_3_0 relative MSL translation", rc == 0 && strstr(m, "c[int(s.a0.x) + 3]") != NULL);
+            ok("vs_3_0 relative MSL translation", rc == 0 && strstr(m, "d3d9_const_rel(c, int(s.a0.x) + 3)") != NULL);
         }
     }
     /* 5b. Source modifiers (e.g. _abs, _bias, _x2). */

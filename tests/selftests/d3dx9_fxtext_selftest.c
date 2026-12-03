@@ -203,7 +203,7 @@ int main(void)
     if (r == 0) ok("truncated name is NUL-terminated", strlen(fxl.params[0].name) < sizeof fxl.params[0].name);
     d3dx9_fxtext_free(&fxl);
 
-    /* ---- ternary / logical operators must not choke the lexer (Lauf 29) ---- */
+    /* ---- ternary / logical operators must not choke the lexer ---- */
     const char *srcops =
         "float4 PS(float2 uv : TEXCOORD0) : COLOR {\n"
         "  float a = uv.x < 1.0 ? 1.0 : 0.0;\n"

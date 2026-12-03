@@ -152,6 +152,6 @@ int main(void) {
         unsetenv("D3DX9FXDUMP");
     }
 
-    printf(fails == 0 ? "test_d3d9_fx_fehlerdiagnose: OK\n" : "test_d3d9_fx_fehlerdiagnose: FAILED\n");
+    printf(fails == 0 ? "test_d3d9_fx_diagnostics: OK\n" : "test_d3d9_fx_diagnostics: FAILED\n");
     return fails != 0;
 }

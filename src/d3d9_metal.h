@@ -65,6 +65,7 @@ void  hle_d3d9_metal_destroy_buffer(void *buf);
 void  hle_d3d9_metal_upload_buffer(void *buf, uint32_t offset, const void *bytes, uint32_t size);
 void *hle_d3d9_metal_rename_buffer(void *buf, int fresh_snapshot);
 uint64_t hle_d3d9_metal_buffer_stats(uint64_t *copies);  /* bytes copied at bind, for d3d9_perf */
+void hle_d3d9_metal_upload_stats(uint64_t *uploads, uint64_t *bytes);  /* texture replaceRegion count/bytes */
 
 /* Pipeline & Shaders */
 void *hle_d3d9_metal_create_pipeline(const char *vs_msl, const char *ps_msl);
@@ -85,6 +86,9 @@ void hle_d3d9_metal_set_sampler(uint32_t stage, void *tex);
 void hle_d3d9_metal_set_sampler_state(uint32_t stage, uint32_t type, uint32_t value);
 /* D3DRS_SRGBWRITEENABLE: render through an sRGB view of the current target. */
 void hle_d3d9_metal_set_srgb_write(int enabled);
+/* D3DRS_BLENDFACTOR as packed D3DCOLOR (ARGB); used by D3DBLEND_BLENDFACTOR /
+ * D3DBLEND_INVBLENDFACTOR. Applied to the encoder before each draw. */
+void hle_d3d9_metal_set_blend_color(uint32_t argb);
 
 /* Fixed-function lighting/material uniform payload uploaded by
  * hle_d3d9_metal_set_ffp_uniforms. The layout must match the FFP MSL shader's

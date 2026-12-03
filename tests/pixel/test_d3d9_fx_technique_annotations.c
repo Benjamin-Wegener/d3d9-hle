@@ -89,8 +89,8 @@ int main(void) {
     call("IDirect3DDevice9::SetVertexDeclaration", 2, (uint32_t[]){ dev, *pDecl });
 
     uint32_t len = 0;
-    char *text = read_file("fxprobe/13_technik_annotationen.fx", &len);
-    if (!text) { fprintf(stderr, "cannot read fxprobe/13_technik_annotationen.fx\n"); return 2; }
+    char *text = read_file("fxprobe/13_technique_annotations.fx", &len);
+    if (!text) { fprintf(stderr, "cannot read fxprobe/13_technique_annotations.fx\n"); return 2; }
     void *src = hle_alloc(len + 1); memcpy(src, text, len + 1); free(text);
     uint32_t *pFX = (uint32_t *)hle_alloc(4), *pErr = (uint32_t *)hle_alloc(4);
     *pFX = 0; *pErr = 0;
@@ -138,7 +138,7 @@ int main(void) {
        PX(8,8) == 0xFFFF0000u && PX(24,8) == 0xFF00FF00u &&
        PX(8,24) == 0xFF0000FFu && PX(24,24) == 0xFFFFFF00u);
 
-    printf(fails == 0 ? "test_d3d9_fx_technik_annotationen: OK\n"
-                      : "test_d3d9_fx_technik_annotationen: FAILED\n");
+    printf(fails == 0 ? "test_d3d9_fx_technique_annotations: OK\n"
+                      : "test_d3d9_fx_technique_annotations: FAILED\n");
     return fails != 0;
 }

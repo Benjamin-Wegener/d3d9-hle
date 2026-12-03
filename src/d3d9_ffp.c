@@ -659,13 +659,20 @@ int d3d9_ffp_generate(const d3d9_ffp_desc_t *desc, char **out_msl, size_t *out_l
                 sb_add(&s, "    na = _b1.a * current.a + _b2.a * (1.0 - current.a);\n");
                 break;
             case D3D9_TEXOP_MODULATEALPHA_ADDCOLOR:
-                /* color-only; alpha unchanged */
+                /* Public D3D9 (research 2.3): as an alpha op it returns the
+                  * second alpha argument. */
+                sb_add(&s, "    na = _b2.a;\n");
                 break;
             case D3D9_TEXOP_MODULATECOLOR_ADDALPHA:
-                /* alpha = arg1.a (already) maybe add? spec: color only; alpha unchanged */
+                /* Public D3D9 (research 2.3): as an alpha op it returns the
+                  * first alpha argument. */
+                sb_add(&s, "    na = _b1.a;\n");
                 break;
             case D3D9_TEXOP_DOTPRODUCT3:
-                /* alpha set in color op */
+                /* MSDN D3DTEXTUREOP: the dot product is replicated to all channels,
+                  * including alpha (effective as an alpha op;
+                  * the colour side sets na as well). */
+                sb_add(&s, "    { float3 _ea = _a1.rgb * 2.0 - 1.0; float3 _eb = _a2.rgb * 2.0 - 1.0; na = clamp(dot(_ea, _eb), 0.0, 1.0); }\n");
                 break;
             case D3D9_TEXOP_MULTIPLYADD:
                 sb_add(&s, "    na = _b0.a + _b1.a * _b2.a;\n");

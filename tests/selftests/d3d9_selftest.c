@@ -153,7 +153,7 @@ int main(void) {
     uint32_t a_ident[4] = { d3d9, 0, 0, A(ident) };
     uint32_t hr = call("IDirect3D9::GetAdapterIdentifier", 4, a_ident);
     ok("GetAdapterIdentifier hr == 0", hr == D3D_OK);
-    ok("GetAdapterIdentifier generic VendorId", ident->VendorId == 0x0000);
+    ok("GetAdapterIdentifier Apple PCI VendorId", ident->VendorId == 0x106B);
     ok("GetAdapterIdentifier generic Description", strstr(ident->Description, "D3D9 HLE") != NULL);
     ok("GetAdapterIdentifier generic Driver", strstr(ident->Driver, "d3d9hle.dll") != NULL);
 
@@ -221,10 +221,10 @@ int main(void) {
     ok("CreateDevice initialized GPU backend", g_gpu_init_calls == 1);
     ok("CreateDevice GPU size == 1280x720", g_gpu_init_w == 1280 && g_gpu_init_h == 720);
 
-    /* CreateDevice akzeptiert alle Behaviour-Flags (Hinweise, die der HLE
-     * annimmt, ohne Hardware-Features vorzutäuschen). SOFTWARE/HARDWARE/
-     * MIXED_VERTEXPROCESSING, FPU_PRESERVE, MULTITHREADED und PUREDEVICE
-     * werden einzeln und kombiniert bestätigt. */
+    /* CreateDevice accepts all behaviour flags (hints the HLE takes
+     * without pretending to have hardware features). SOFTWARE/HARDWARE/
+     * MIXED_VERTEXPROCESSING, FPU_PRESERVE, MULTITHREADED and PUREDEVICE
+     * are confirmed one by one and combined. */
     static const uint32_t dev_flags[] = {
         D3DCREATE_SOFTWARE_VERTEXPROCESSING,
         D3DCREATE_HARDWARE_VERTEXPROCESSING,
@@ -240,9 +240,9 @@ int main(void) {
             d3d9, 0, D3DDEVTYPE_HAL, 0x1001,
             dev_flags[f], A(pp), A(pDevF)
         };
-        ok("CreateDevice mit Behaviour-Flags",
+        ok("CreateDevice with behaviour flags",
            call("IDirect3D9::CreateDevice", 7, a_devf) == D3D_OK);
-        ok("CreateDevice mit Flags liefert Gerät", *pDevF != 0);
+        ok("CreateDevice with flags returns a device", *pDevF != 0);
     }
 
     /* 8. Device state and parameters */
@@ -303,9 +303,9 @@ int main(void) {
     pp2->BackBufferWidth = 800;
     pp2->BackBufferHeight = 600;
     uint32_t a_reset[2] = { dev, A(pp2) };
-    /* Der Zähler wird zurückgesetzt, weil der vorangehende
-     * Behaviour-Flag-Loop weitere Geräte (und damit init_device-Aufrufe)
-     * erzeugt hat. */
+    /* Reset the counter because the preceding
+     * behaviour flag loop created more devices (and so init_device
+     * calls). */
     g_gpu_init_calls = 0;
     g_gpu_init_w = 0;
     g_gpu_init_h = 0;
@@ -319,19 +319,19 @@ int main(void) {
     call("IDirect3DDevice9::Reset", 2, a_reset);
     ok("Reset restored GPU backend to 1280x720",
        g_gpu_init_calls == 2 && g_gpu_init_w == 1280 && g_gpu_init_h == 720);
-    /* Reset mit Format- und Fensterwechsel (beide Formate sind anlegbar,
-     * Fenster und Vollbild werden akzeptiert). */
+    /* Reset changing format and window mode (both formats can be created,
+     * windowed and full screen are accepted). */
     D3DPRESENT_PARAMETERS *pp3 = (D3DPRESENT_PARAMETERS *)hle_alloc(sizeof(D3DPRESENT_PARAMETERS));
     memcpy(pp3, pp, sizeof(*pp));
     pp3->BackBufferFormat = D3DFMT_X8R8G8B8;
     pp3->Windowed = 0;
     uint32_t a_reset3[2] = { dev, A(pp3) };
-    ok("Reset auf X8R8G8B8 fullscreen == D3D_OK",
+    ok("Reset to X8R8G8B8 fullscreen == D3D_OK",
        call("IDirect3DDevice9::Reset", 2, a_reset3) == D3D_OK);
     memcpy(pp3, pp, sizeof(*pp));
     pp3->BackBufferFormat = D3DFMT_X8R8G8B8;
     pp3->Windowed = 1;
-    ok("Reset zurück auf A8R8G8B8 windowed == D3D_OK",
+    ok("Reset back to A8R8G8B8 windowed == D3D_OK",
        call("IDirect3DDevice9::Reset", 2, a_reset3) == D3D_OK);
     hle_d3d9_set_gpu(g_gpu_prev);
 
@@ -513,51 +513,27 @@ int main(void) {
         ok("4x4x2 clamped level 2 is 1x1x1", hr == D3D_OK && vd->Width == 1 && vd->Height == 1 && vd->Depth == 1);
         call("IDirect3DVolumeTexture9::Release", 1, (uint32_t[]){ *pv });
 
-        /* DXT1: 8x8x2 -> row 2 blocks*8=16, slice 16*2 blocks=32.
-         * DXT5: 8x8x2 -> row 2*16=32, slice 32*2=64. */
+        /* DXT volumes: Metal 3D textures cannot be block-compressed (BC is 2D
+         * only). The HLE rejects them honestly with NOTAVAILABLE instead of
+         * a fake BGRA8 volume. CPU-side DXT geometry stays tested in
+         * d3d9_format_selftest (pitch/level size), not via GPU volumes. */
         hr = call("IDirect3DDevice9::CreateVolumeTexture", 10,
                   (uint32_t[]){ dev, 8, 8, 2, 1, 0, D3DFMT_DXT1, D3DPOOL_MANAGED, A(pv), 0 });
-        ok("CreateVolumeTexture DXT1", hr == D3D_OK && *pv != 0);
-        hr = call("IDirect3DVolumeTexture9::LockBox", 5, (uint32_t[]){ *pv, 0, A(lb), 0, 0 });
-        ok("DXT1 LockBox", hr == D3D_OK && lb->pBits != 0);
-        ok("DXT1 RowPitch == 16", lb->RowPitch == 16);
-        ok("DXT1 SlicePitch == 32", lb->SlicePitch == 32);
-        void *base = hle_ptr(lb->pBits);
-        uint32_t a_ub[2] = { *pv, 0 };
-        call("IDirect3DVolumeTexture9::UnlockBox", 2, a_ub);
-        /* Left=4,Top=4 -> block (1,1); Front=1 -> second slice. */
-        D3DBOX *box = (D3DBOX *)hle_alloc(sizeof(*box));
-        box->Left = 4; box->Top = 4; box->Right = 8; box->Bottom = 8;
-        box->Front = 1; box->Back = 2;
-        hr = call("IDirect3DVolumeTexture9::LockBox", 5,
-                  (uint32_t[]){ *pv, 0, A(lb), A(box), 0 });
-        ok("DXT1 box LockBox", hr == D3D_OK);
-        ok("DXT1 box offset == slice + row + block",
-           hle_ptr(lb->pBits) == (uint8_t *)base + 32 + 16 + 8);
-        call("IDirect3DVolumeTexture9::UnlockBox", 2, a_ub);
-        D3DBOX *bad = (D3DBOX *)hle_alloc(sizeof(*bad));
-        bad->Left = 0; bad->Top = 0; bad->Right = 0; bad->Bottom = 8;
-        bad->Front = 0; bad->Back = 2;                   /* Right == Left: empty */
-        ok("empty box rejected",
-           call("IDirect3DVolumeTexture9::LockBox", 5,
-                (uint32_t[]){ *pv, 0, A(lb), A(bad), 0 }) == D3DERR_INVALIDCALL);
-        D3DBOX *oob = (D3DBOX *)hle_alloc(sizeof(*oob));
-        oob->Left = 0; oob->Top = 0; oob->Right = 12; oob->Bottom = 8;
-        oob->Front = 0; oob->Back = 2;                   /* Right > width */
-        ok("out-of-range box rejected",
-           call("IDirect3DVolumeTexture9::LockBox", 5,
-                (uint32_t[]){ *pv, 0, A(lb), A(oob), 0 }) == D3DERR_INVALIDCALL);
-        call("IDirect3DVolumeTexture9::Release", 1, (uint32_t[]){ *pv });
+        ok("CreateVolumeTexture DXT1 -> NOTAVAILABLE", hr == D3DERR_NOTAVAILABLE && *pv == 0);
+        if (hr == D3D_OK && *pv) {
+            call("IDirect3DVolumeTexture9::Release", 1, (uint32_t[]){ *pv });
+            *pv = 0;
+        }
+        /* DXT box geometry (pitch, offsets, empty/OOB rejects) stays covered
+         * by the 2D DXT paths and d3d9_format_selftest; volumes reject BC. */
 
         hr = call("IDirect3DDevice9::CreateVolumeTexture", 10,
                   (uint32_t[]){ dev, 8, 8, 2, 1, 0, D3DFMT_DXT5, D3DPOOL_MANAGED, A(pv), 0 });
-        ok("CreateVolumeTexture DXT5", hr == D3D_OK && *pv != 0);
-        hr = call("IDirect3DVolumeTexture9::LockBox", 5, (uint32_t[]){ *pv, 0, A(lb), 0, 0 });
-        ok("DXT5 LockBox", hr == D3D_OK);
-        ok("DXT5 RowPitch == 32", lb->RowPitch == 32);
-        ok("DXT5 SlicePitch == 64", lb->SlicePitch == 64);
-        call("IDirect3DVolumeTexture9::UnlockBox", 2, (uint32_t[]){ *pv, 0 });
-        call("IDirect3DVolumeTexture9::Release", 1, (uint32_t[]){ *pv });
+        ok("CreateVolumeTexture DXT5 -> NOTAVAILABLE", hr == D3DERR_NOTAVAILABLE && *pv == 0);
+        if (hr == D3D_OK && *pv) {
+            call("IDirect3DVolumeTexture9::Release", 1, (uint32_t[]){ *pv });
+            *pv = 0;
+        }
     }
 
     /* UpdateTexture must copy volume and cube textures, not reinterpret them
@@ -1546,6 +1522,14 @@ int main(void) {
         ok("SetRenderState(DESTBLENDALPHA,D3DBLEND_INVSRCALPHA) D3D_OK",
            call("IDirect3DDevice9::SetRenderState", 3,
                 (uint32_t[]){ dev, D3DRS_DESTBLENDALPHA, D3DBLEND_INVSRCALPHA }) == D3D_OK);
+        /* Public separate-alpha defaults equal the rgb defaults (ONE/ZERO),
+         * so the rgb factors must be set explicitly for a true == comparison. */
+        ok("SetRenderState(SRCBLEND,D3DBLEND_SRCALPHA) D3D_OK",
+           call("IDirect3DDevice9::SetRenderState", 3,
+                (uint32_t[]){ dev, D3DRS_SRCBLEND, D3DBLEND_SRCALPHA }) == D3D_OK);
+        ok("SetRenderState(DESTBLEND,D3DBLEND_INVSRCALPHA) D3D_OK",
+           call("IDirect3DDevice9::SetRenderState", 3,
+                (uint32_t[]){ dev, D3DRS_DESTBLEND, D3DBLEND_INVSRCALPHA }) == D3D_OK);
         ok("DrawPrimitive with separate alpha == rgb == D3D_OK",
            call("IDirect3DDevice9::DrawPrimitive", 4, a_draw) == D3D_OK);
         ok("SetRenderState(SEPARATEALPHABLENDENABLE,0) D3D_OK",

@@ -251,6 +251,11 @@ void    *hle_handle_obj(uint32_t h, int type);
 int      hle_handle_type(uint32_t h);
 int      hle_handle_close(uint32_t h);                /* 1 if it was a handle */
 void     hle_handle_set_closer(int type, void (*fn)(void *));
+/* Called for every closed handle, before its slot can be reused. A registry
+ * keyed by handle (named kernel objects) must drop the entry here, otherwise
+ * Create/Open by name hands out a stale number that now names a different
+ * object. The caller holds the machine; do not take a guest-object lock here. */
+extern void (*hle_on_handle_close)(uint32_t h, int type);
 
 /* ---- paths (hle_path.c) ----
  * Guest (Windows) paths to host paths: drive letters map to host directories
@@ -286,6 +291,8 @@ void  hle_leave_cs(uint32_t cs);
 uint32_t hle_wait(int n, const uint32_t *handles, int all, uint32_t timeout_ms);  /* WaitForMultipleObjects */
 extern int (*hle_wait_hook)(uint32_t h);           /* a host's own waitable: 1 ready, 0 not, -1 not mine */
 void  hle_set_event(uint32_t h);                    /* SetEvent, under the machine */
+void  hle_wait_signal(void);                        /* wake waiters after a signal */
+uint32_t hle_handle_gen(uint32_t h);                /* changes when the number is reused */
 int   hle_filetrace(void);                         /* HLE_FILETRACE=1: log file opens */
 void  hle_set_module_path(const char *real_path);  /* real image path -> GetModuleFileNameA */
 int   hle_exe_path(char *out, size_t n);           /* this program's own path (the host's, not the guest's); 0 if unknown */

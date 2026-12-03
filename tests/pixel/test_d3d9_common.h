@@ -67,6 +67,11 @@ static uint32_t make_device(void) {
      * (test_d3d9_cull_default.c). */
     call("IDirect3DDevice9::SetRenderState", 3,
          (uint32_t[]){ *pDev, 22 /* D3DRS_CULLMODE */, 1 /* D3DCULL_NONE */ });
+    /* Public D3D9 default is D3DRS_LIGHTING=TRUE; these tests want unlit
+     * vertex colours, so opt out explicitly instead of relying on a wrong
+     * zero default. Lighting itself has its own tests. */
+    call("IDirect3DDevice9::SetRenderState", 3,
+         (uint32_t[]){ *pDev, 137 /* D3DRS_LIGHTING */, 0 });
     return *pDev;
 }
 

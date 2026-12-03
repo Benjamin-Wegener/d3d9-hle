@@ -26,3 +26,8 @@ void recomp_host_init(void) {
     win32hle_register(win32hle_d3dx9_compiler);
     win32hle_register(win32hle_d3dx9_fxsource);
 }
+
+/* This library ships no user32: a host with its own message loop and window
+ * procedures replaces these two weak placeholders. */
+__attribute__((weak)) void hle_wake_message_loop(void) {}
+__attribute__((weak)) void (*hle_proc_hook)(uint32_t hwnd, uint32_t msg, uint32_t wParam, uint32_t lParam);

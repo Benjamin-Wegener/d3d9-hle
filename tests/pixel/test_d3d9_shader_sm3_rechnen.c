@@ -309,13 +309,15 @@ int main(void) {
       ok("cnd rejected in vs_3_0",
          d3d9_translate_shader_to_msl(t, sizeof t / 4, 0, msl, sizeof msl, err, sizeof err) != 0 &&
          strstr(err, "not supported") != NULL); }
-    /* lit is VS-only in SM3. d3d9_lit(0,0.5,0.25,2) sets .y = 0.5 (diffuse);
-     * broadcast .yyyy so the varying carries one unambiguous scalar. */
+    /* lit is VS-only in SM3. d3d9_lit(1,0.5,0.25,2) sets .y = src.x = 1
+     * (diffuse); broadcast .yyyy so the varying carries one unambiguous
+     * scalar.  The old 0x80808080 expected 0.5 from src.y, which is not
+     * what the documented lit instruction writes into dest.y. */
     { uint32_t t[] = { 0xFFFE0300u, OP(1u,2), DST(4,0), SRC(1,0),
                        DEF(0,1,0.5f,0.25f,2), OP(0x10u,2), DST(0,0), SRC(2,0),
                        OP(1u,2), DST(0,1), (REG(0,0)|(0x55u<<16u)),
                        OP(1u,2), DST(6,9), SRC(0,1), END };
-      run_vs("lit vs_3_0", t, sizeof t / 4, 0x80808080u); }
+      run_vs("lit vs_3_0", t, sizeof t / 4, 0xFFFFFFFFu); }
 
     printf(fails == 0 ? "test_d3d9_shader_sm3_rechnen: OK\n" : "test_d3d9_shader_sm3_rechnen: FAILED\n");
     return fails != 0;

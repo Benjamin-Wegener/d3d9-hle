@@ -1,12 +1,12 @@
 /*
- * test_d3d9_geraetestart.c - Realer Metal Pixel-Test für den D3D9-Gerätestart:
- * Fenster (Windowed) anlegen, per Clear einen Pixel schreiben, aus Metal
- * auslesen, dann Reset (Größe/Format/Fenster) und erneut Pixel-Readback.
+  * test_d3d9_device_startup.c - real Metal pixel test for D3D9 device start:
+  * create a (windowed) window, write one pixel with Clear, read it back from
+  * Metal, then Reset (size/format/window) and read back a pixel again.
  *
- * Alle Zeichen erfolgen über echte D3D9-Aufrufe; der Framebuffer wird mit
- * hle_d3d9_metal_read_pixels() aus dem Metal-Render-Target ausgelesen. Kein
- * simuliertes Gerät, kein Software-Rasterizer, keine direkten Schreibvorgänge
- * ins Target.
+  * All drawing goes through real D3D9 calls; the frame buffer is read from the
+  * Metal render target with hle_d3d9_metal_read_pixels(). No simulated
+  * device, no software rasteriser, no direct writes
+  * into the target.
  */
 #define RECOMP_GENERATED_CODE
 #define _GNU_SOURCE
@@ -40,7 +40,7 @@ int main(void) {
     win32hle_register(win32hle_d3d9);
 
     if (hle_d3d9_metal_enable() != 0) {
-        printf("  [FAIL] Metal backend nicht verf\u00fcgbar\n");
+        printf("  [FAIL] Metal backend not available\n");
         return 1;
     }
     ok("Metal backend aktiv", hle_d3d9_metal_is_active());
@@ -57,7 +57,7 @@ int main(void) {
     pp->BackBufferCount = 1;
     pp->MultiSampleType = 0;                 /* D3DMULTISAMPLE_NONE */
     pp->SwapEffect = D3DSWAPEFFECT_DISCARD;
-    pp->hDeviceWindow = 0;                   /* kein echtes Fenster im HLE-Test */
+    pp->hDeviceWindow = 0;                   /* no real window in the HLE test */
     pp->Windowed = 1;
     pp->EnableAutoDepthStencil = 0;
     pp->AutoDepthStencilFormat = D3DFMT_UNKNOWN;
@@ -80,7 +80,7 @@ int main(void) {
     memcpy(&z_raw, &z, 4);
     uint32_t pixels[W * H];
 
-    /* Fenster: Clear zu Rot, Pixel aus Metal auslesen. */
+    /* Window: Clear to red, read pixels back from Metal. */
     uint32_t red = 0xFFFF0000u;
     uint32_t a_clr[7] = { dev, 0, 0, D3DCLEAR_TARGET, red, z_raw, 0 };
     hr = call("IDirect3DDevice9::Clear", 7, a_clr);
@@ -89,10 +89,10 @@ int main(void) {
        hle_d3d9_metal_read_pixels(0, 0, W, H, pixels, W * 4) == 0);
     int all_red = 1;
     for (int i = 0; i < W * H; i++) if (pixels[i] != red) { all_red = 0; break; }
-    ok("alle Fenster-Pixel == 0xFFFF0000", all_red);
+    ok("all window pixels == 0xFFFF0000", all_red);
     if (!all_red) printf("    erstes Fehlpixel: 0x%08X\n", pixels[0]);
 
-    /* Reset: kleinere Gr\u00f6ße, anderes Format, bleibt windowed. */
+    /* Reset: smaller size, other format, stays windowed. */
     D3DPRESENT_PARAMETERS *pp2 = (D3DPRESENT_PARAMETERS *)hle_alloc(sizeof(*pp2));
     memcpy(pp2, pp, sizeof(*pp));
     pp2->BackBufferWidth = 32;
@@ -103,17 +103,17 @@ int main(void) {
     hr = call("IDirect3DDevice9::Reset", 2, a_reset);
     ok("Reset (32x32, X8R8G8B8, windowed)", hr == D3D_OK);
 
-    /* Nach dem Reset in die neue Größe clearen und auslesen. */
+    /* After Reset, clear at the new size and read back. */
     uint32_t px2[32 * 32];
     uint32_t blue = 0xFF0000FFu;
     uint32_t a_clr2[7] = { dev, 0, 0, D3DCLEAR_TARGET, blue, z_raw, 0 };
     hr = call("IDirect3DDevice9::Clear", 7, a_clr2);
-    ok("Clear nach Reset (Blau)", hr == D3D_OK);
-    ok("Metal-Readback nach Reset",
+    ok("Clear after Reset (blue)", hr == D3D_OK);
+    ok("Metal readback after Reset",
        hle_d3d9_metal_read_pixels(0, 0, 32, 32, px2, 32 * 4) == 0);
     int all_blue = 1;
     for (int i = 0; i < 32 * 32; i++) if (px2[i] != blue) { all_blue = 0; break; }
-    ok("alle Pixel nach Reset == 0xFF0000FF", all_blue);
+    ok("all pixels after Reset == 0xFF0000FF", all_blue);
     if (!all_blue) printf("    erstes Fehlpixel: 0x%08X\n", px2[0]);
 
     uint32_t a_rel[1] = { dev };
@@ -122,6 +122,6 @@ int main(void) {
     call("IDirect3D9::Release", 1, a_rel);
     hle_d3d9_metal_shutdown_device();
 
-    printf(fails == 0 ? "test_d3d9_geraetestart: OK\n" : "test_d3d9_geraetestart: FEHLGESCHLAGEN\n");
+    printf(fails == 0 ? "test_d3d9_device_startup: OK\n" : "test_d3d9_device_startup: FAILED\n");
     return fails != 0;
 }

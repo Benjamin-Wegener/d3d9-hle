@@ -4,8 +4,7 @@
  * the Metal backend was initialized, and the very first SetRenderState
  * dereferenced a stale device context (objects built against an older
  * d3d9_device_ctx_t layout). The general fix is dependency tracking in the
- * build (-MMD/-MP in host/Makefile), documented in
- * berichte/setrenderstate-absturz.md.
+ * build (-MMD/-MP in host/Makefile).
  *
  * This test has two independent jobs, both with values taken from the public
  * D3D9 semantics, not from the implementation:
@@ -40,7 +39,7 @@ static uint32_t call(const char *name, int n, const uint32_t *a) {
 #define W 32
 #define H 32
 
-/* Public D3D9 values (also listed in berichte/setrenderstate-absturz.md). */
+/* Public D3D9 values (from the headers). */
 #define D3DPRESENT_INTERVAL_IMMEDIATE   0x80000000u
 #define D3DCREATE_HWVP                  0x00000040u
 #define D3DCREATE_FPU_PRESERVE          0x00000002u
@@ -54,7 +53,7 @@ static uint32_t call(const char *name, int n, const uint32_t *a) {
 #define D3DRS_ALPHABLENDENABLE          27u
 #define D3DRS_SCISSORTESTENABLE         174u
 #define D3DRS_COLORWRITEENABLE          168u
-#define D3DRS_SRGBWRITEENABLE           4034u
+#define D3DRS_SRGBWRITEENABLE           194u
 #define D3DCLEAR_TARGET_Z              3u
 #define D3DBLEND_ONE                    2u
 #define D3DCMP_LESSEQUAL                4u
@@ -117,7 +116,7 @@ int main(void) {
     /* Real states with documented, valid values: each must be accepted. */
     static const uint32_t pairs[][2] = {
         { D3DRS_ZENABLE, 1u }, { D3DRS_ZWRITEENABLE, 1u },
-        { D3DRS_ALPHABLENDENABLE, 0u }, { D3DRS_CULLMODE, 0u },
+        { D3DRS_ALPHABLENDENABLE, 0u }, { D3DRS_CULLMODE, 1u },
         { D3DRS_ZFUNC, D3DCMP_LESSEQUAL }, { D3DRS_SRCBLEND, D3DBLEND_ONE },
         { D3DRS_DESTBLEND, D3DBLEND_ONE }, { D3DRS_SCISSORTESTENABLE, 0u },
         { D3DRS_SRGBWRITEENABLE, 0u }, { D3DRS_COLORWRITEENABLE, 15u }

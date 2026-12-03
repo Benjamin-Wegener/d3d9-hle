@@ -2,7 +2,7 @@
  * colour channels" (d3d9types.h / IDirect3DDevice9::SetRenderState docs).
  * The HLE used `rs[168] ? rs[168] : 0xF`, turning 0 into the default 0xF.
  *
- * Sollwerte, von Hand aus der oeffentlichen Doku bestimmt:
+ * Expected values, worked out by hand from the public documentation:
  *   Clear color    0xFF0000FF (blue), vertex colour red (1,0,0,1).
  *   mask 0xF       -> all channels from red vertex:       0xFFFF0000.
  *   mask 0x1       -> same result (red channel only).

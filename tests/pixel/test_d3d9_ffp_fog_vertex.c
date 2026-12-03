@@ -308,6 +308,6 @@ int main(void) {
     run_device_case(dev, "device: table mode uses device z (f=0.75)",
                     0.5f, 1.5f, 3, 0, 1, 0.0f, 3.0f, gray(0.75f));
 
-    printf("test_d3d9_ffp_nebel: %s\n", fails ? "FAILED" : "OK");
+    printf("test_d3d9_ffp_fog_vertex: %s\n", fails ? "FAILED" : "OK");
     return fails != 0;
 }

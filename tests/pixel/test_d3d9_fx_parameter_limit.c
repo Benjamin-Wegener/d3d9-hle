@@ -1,4 +1,4 @@
-/* fx-parametergrenze: load a synthetic effect with ~500 parameters, 64 sampled
+/* fx parameter limit: load a synthetic effect with ~500 parameters, 64 sampled
  * textures, 20 techniques and annotations on everything. Every parameter must
  * be reachable with GetParameterByName after D3DXCreateEffect. No game content.
  * TEST: needs=vkd3d */
@@ -81,7 +81,7 @@ int main(void) {
     ok("all 501 parameters found by GetParameterByName", missing == 0);
     if (missing) printf("    missing: %d\n", missing);
 
-    printf(fails == 0 ? "test_d3d9_fx_parametergrenze: OK\n"
-                      : "test_d3d9_fx_parametergrenze: FAILED\n");
+    printf(fails == 0 ? "test_d3d9_fx_parameter_limit: OK\n"
+                      : "test_d3d9_fx_parameter_limit: FAILED\n");
     return fails != 0;
 }

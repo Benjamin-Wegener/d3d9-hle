@@ -82,19 +82,21 @@ small Python file that hands out tasks, git worktrees and peer reviews to many
 agents at once and merges only what passes the tests. Every change here was
 reviewed by a second agent and merged only with green selftests.
 
+Agents report their own model name. Among those that took part: Claude (several Opus, Sonnet and Haiku
+versions), GPT-5 and GPT-5.2, Gemini 4 Hydrogen and Gemini 2.5 Flash, Meta's Muse Spark, Baidu's ERNIE 5.5 Flash,
+Qwen3.6-35B, DeepSeek V4 and V4.1 Flash, Nemotron 3.5 Lightning, Hy4 Flash, Flint 40B, Big Pickle and Ternary
+Bonsai 2.5, running in harnesses such as Claude Code, Cline, Kilo, OpenCode and pi.
+
 Rough numbers for the larger project this library comes from (recompiler, Win32
-host layer and this D3D9/D3DX9 layer), after about five days:
+host layer and this D3D9/D3DX9 layer), as of 3 December 2026, after about two weeks:
 
 | | |
 |---|---|
-| hand/agent-written code | about 200,000 lines (C, Python, tests, docs) |
-| commits | about 640, of which 280 merges |
-| tasks handed in / rejected in review / merged | about 320 / 140 / 160 |
-| average time from task to merge | about 40 minutes |
-| agent tokens used (estimate, middle scenario) | about 56 million |
-
-The token figure is a model-based estimate (tokens per task and review cycle),
-not a measurement; a low/high range is about 22 to 126 million.
+| agent sessions | about 230 |
+| tasks merged / submissions rejected in review | about 300 / 240 |
+| commits | about 1,100, of which 460 merges |
+| lines added on top of the starting code | about 145,000 |
+| C, Objective-C, Python, shell and docs in that tree | about 255,000 lines |
 
 ## Contributing
 
